@@ -94,6 +94,82 @@ def test_falling_name_is_marked_avoid():
     assert any(item.ticker == "TATASTEEL.NS" and item.amount == 0 for item in avoided)
 
 
+def test_a_share_above_its_slice_is_left_out_not_sized_to_zero():
+    frames = {"RICH.NS": _line(50_000, 60_000), "CHEAP.NS": _line(100, 140)}
+    book = recommend(
+        frames,
+        InvestorProfile(capital=10_000, risk="balanced", horizon="both", max_names=2),
+        sectors=sector_map(list(frames)),
+        regime="BULL_TREND",
+    )
+    assert all(item.ticker != "RICH.NS" for item in book.recommendations)
+    assert any("RICH.NS" in note for note in book.notes)
+    assert [row.ticker for row in book.left_out] == ["RICH.NS"]
+    assert book.left_out[0].capital_needed >= book.left_out[0].last_price
+    buys = [item for item in book.recommendations if item.action == "buy"]
+    assert buys
+    assert all(item.shares >= 1 and item.amount >= item.last_price for item in buys)
+
+
+def test_left_out_names_say_what_capital_would_carry_them():
+    frames = {
+        "RICH.NS": _line(50_000, 60_000),
+        "MID.NS": _line(2_000, 2_600),
+        "CHEAP.NS": _line(100, 140),
+    }
+    book = recommend(
+        frames,
+        InvestorProfile(capital=10_000, risk="balanced", horizon="both", max_names=3),
+        sectors=sector_map(list(frames)),
+        regime="BULL_TREND",
+    )
+    assert book.left_out
+    assert all(row.capital_needed > book.profile.capital for row in book.left_out)
+    assert [row.capital_needed for row in book.left_out] == sorted(
+        row.capital_needed for row in book.left_out
+    )
+
+
+def test_dropping_one_rich_name_lets_the_rest_fit():
+    frames = {
+        "RELIANCE.NS": _line(70_000, 95_000),
+        "ICICIBANK.NS": _line(70_000, 95_000),
+        "TCS.NS": _line(70_000, 95_000),
+        "ITC.NS": _line(70_000, 95_000),
+        "LT.NS": _line(70_000, 95_000),
+    }
+    book = recommend(
+        frames,
+        InvestorProfile(capital=500_000, risk="growth", horizon="trading", max_names=6),
+        sectors=sector_map(list(frames)),
+        regime="BULL_TREND",
+    )
+    buys = [item for item in book.recommendations if item.action == "buy"]
+    assert len(buys) == 4
+    assert len(book.left_out) == 1
+    assert all(item.shares >= 1 and item.amount >= item.last_price for item in buys)
+
+
+def test_no_buy_is_sized_to_zero_shares():
+    frames = {
+        "RICH.NS": _line(50_000, 60_000),
+        "MID.NS": _line(2_000, 2_600),
+        "CHEAP.NS": _line(100, 140),
+    }
+    sectors = sector_map(list(frames))
+    for risk in ("conservative", "balanced", "growth"):
+        for capital in (10_000, 50_000):
+            book = recommend(
+                frames,
+                InvestorProfile(capital=capital, risk=risk, horizon="both", max_names=3),
+                sectors=sectors,
+                regime="BULL_TREND",
+            )
+            buys = [item for item in book.recommendations if item.action == "buy"]
+            assert all(item.shares >= 1 for item in buys), (risk, capital)
+            assert all(item.amount >= item.last_price for item in buys), (risk, capital)
+
+
 def test_a_choppy_push_lands_in_the_trading_sleeve():
     book = recommend(
         demo_frames(),

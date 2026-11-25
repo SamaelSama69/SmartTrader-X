@@ -64,6 +64,16 @@ class Recommendation:
 
 
 @dataclass
+class LeftOut:
+    """A ranked name that one whole share priced out of its slice of the book."""
+
+    ticker: str
+    sector: str
+    last_price: float
+    capital_needed: float
+
+
+@dataclass
 class RecommendationBook:
     as_of: str
     regime: str
@@ -72,6 +82,7 @@ class RecommendationBook:
     cash_amount: float
     recommendations: list[Recommendation]
     notes: list[str] = field(default_factory=list)
+    left_out: list[LeftOut] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         payload = asdict(self)

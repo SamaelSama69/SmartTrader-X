@@ -56,6 +56,11 @@ def main() -> None:
             f"INR {item.amount:>10,.0f}  {item.shares:>5} sh  "
             f"stop {item.stop}"
         )
+    for row in book.left_out:
+        print(
+            f"LEFT   {row.ticker:<16} one share INR {row.last_price:>10,.0f}  "
+            f"needs about INR {row.capital_needed:>10,.0f}"
+        )
     print()
     print(f"Wrote {destination}")
 

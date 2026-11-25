@@ -19,6 +19,7 @@ from recommender.funds import SCHEMES, fee_hurdle, fetch_nav, fund_exit
 from recommender.indicators import atr, bollinger, review
 from recommender.ledger import Holding, load_book, sample_book, save_book
 from recommender.market_clock import session
+from recommender.nav import current_ticket, goto
 from recommender.performance import summarize
 from recommender.watch import Watch, load_watch, save_watch
 
@@ -42,12 +43,52 @@ def render_home() -> None:
         st.info(f"NSE cash session is closed. {clock['as_of']}. {clock['reason']}.")
 
     holdings = load_book(BOOK_PATH)
+
+    with st.expander("New here? Follow the four-step flow", expanded=not holdings):
+        st.markdown(
+            "1. **Recommendations** — set capital, risk and horizon, then build the book.\n"
+            "2. **Testing Lab** — run the walkthrough on a name before you spend money.\n"
+            "3. **Costs** — price the round trip. Then place the delivery buy and its GTT stop and target "
+            "in your broker app; this app never places an order.\n"
+            "4. **Holdings** — record the fill, then track it here and on the watchlist."
+        )
+        step1, step2, step3, step4 = st.columns(4)
+        step1.button(
+            "1 · Build a book",
+            key="home_to_recs",
+            width="stretch",
+            on_click=goto,
+            args=("Recommendations",),
+        )
+        step2.button(
+            "2 · Test a name",
+            key="home_to_lab",
+            width="stretch",
+            on_click=goto,
+            args=("🧪 Testing Lab",),
+        )
+        step3.button(
+            "3 · Price the costs",
+            key="home_to_costs",
+            width="stretch",
+            on_click=goto,
+            args=("Costs",),
+        )
+        step4.button(
+            "4 · Record a holding",
+            key="home_to_holdings",
+            width="stretch",
+            on_click=goto,
+            args=("Holdings",),
+        )
+
     if holdings:
-        marks = _marks(holdings, use_live=False)
+        marks = _marks(holdings)
         rows = []
         for item in holdings:
             mark = marks.get((item.kind, item.symbol), item.average_price)
             value = item.market_value(mark)
+            exit_cost = _exit_cost(item, value, True)
             rows.append(
                 {
                     "name": item.name,
@@ -55,14 +96,18 @@ def render_home() -> None:
                     "kind": item.kind,
                     "invested": item.invested(),
                     "value": value,
-                    "exit": _exit_cost(item, value, True),
+                    "exit": exit_cost,
+                    "net P&L": round(value - exit_cost - item.invested(), 2),
                 }
             )
         report = summarize(rows)
-        invested, marked, result, top = st.columns(4)
+        net_total = round(sum(row["net P&L"] for row in report["lines"]), 2)
+        net_return = net_total / report["invested"] if report["invested"] else 0.0
+        invested, marked, result, net, top = st.columns(5)
         invested.metric("Invested", f"INR {report['invested']:,.0f}")
         marked.metric("Marked value", f"INR {report['value']:,.0f}")
         result.metric("Open result", f"INR {report['pnl']:,.0f}", f"{report['return']:.1%}")
+        net.metric("After exit", f"INR {net_total:,.0f}", f"{net_return:.1%}")
         top.metric("Largest line", report["top_name"] or "—", f"{report['top_weight']:.0%}")
         if report["top_weight"] >= 0.25:
             st.warning(
@@ -72,7 +117,11 @@ def render_home() -> None:
         table = pd.DataFrame(report["lines"])
         table["weight"] = table["weight"].map(lambda weight: f"{weight:.0%}")
         st.dataframe(table, hide_index=True, width="stretch")
-        st.caption("Marks on this page use the sample prices unless you open Holdings and turn live marks on. The mix is the point.")
+        st.caption(
+            "Marks on this page are the latest NSE close from Yahoo Finance, cached for a minute. "
+            "A line with no live price is marked at what you paid, and the page says so. "
+            "The net column is the open result once that line's sell charges are paid."
+        )
     else:
         st.info("The holdings book is empty. Add a line on Holdings, or load the sample there, and the mix shows up here.")
 
@@ -105,13 +154,16 @@ def render_home() -> None:
         board.append(
             {
                 "Symbol": item.symbol,
-                "Last": "" if price is None else round(price, 2),
-                "Above": item.above if item.above is not None else "",
-                "Below": item.below if item.below is not None else "",
+                "Last": None if price is None else round(price, 2),
+                "Above": item.above,
+                "Below": item.below,
                 "Alert": "no mark" if price is None else item.status(price),
             }
         )
-    st.dataframe(pd.DataFrame(board), hide_index=True, width="stretch")
+    frame = pd.DataFrame(board)
+    for column in ("Last", "Above", "Below"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    st.dataframe(frame, hide_index=True, width="stretch")
     labels = [item.symbol for item in rows]
     drop = st.selectbox("Remove from watch", labels)
     if st.button("Remove watch"):
@@ -186,8 +238,30 @@ def render_live_desk() -> None:
 
 def render_costs() -> None:
     st.subheader("What the platforms charge")
+    st.caption("Step 3 · Price the ticket before you place it.")
     st.caption(DISCLAIMER)
     st.caption(SCHEDULE_AS_OF)
+
+    ticket = current_ticket()
+    if ticket:
+        st.info(
+            f"Ticket from your book: **{ticket.ticker}** · {ticket.shares} share(s) · "
+            f"about INR {ticket.amount:,.0f}. The buy value below is prefilled; change it to your actual fill."
+        )
+        st.caption(
+            f"Plan from the book: stop INR {ticket.stop:,.2f} · target INR {ticket.target:,.2f} · "
+            f"review after {ticket.horizon_days} days."
+        )
+        if not st.session_state.get("rec_live"):
+            st.warning(
+                "This ticket came from the sample market, not live NSE prices. "
+                "Rebuild the book with **Live NSE prices** ticked before you place an order."
+            )
+        if st.session_state.get("cost_prefill") != ticket.ticker:
+            st.session_state.cost_amount = max(500.0, float(ticket.amount))
+            st.session_state.cost_prefill = ticket.ticker
+    if "cost_amount" not in st.session_state:
+        st.session_state.cost_amount = 100_000.0
 
     platform, product, amount_col, move_col, share_col = st.columns([1, 1, 1, 1, 1])
     with platform:
@@ -195,7 +269,7 @@ def render_costs() -> None:
     with product:
         kind = st.selectbox("Product", ["delivery", "intraday"], format_func=str.title, key="cost_product")
     with amount_col:
-        amount = st.number_input("Buy value (INR)", min_value=500.0, value=100_000.0, step=5_000.0)
+        amount = st.number_input("Buy value (INR)", min_value=500.0, step=5_000.0, key="cost_amount")
     with move_col:
         move = st.slider("Illustrated rise", min_value=0.0, max_value=0.20, value=0.05, step=0.01)
     with share_col:
@@ -241,6 +315,15 @@ def render_costs() -> None:
         )
     st.dataframe(pd.DataFrame(board), hide_index=True, width="stretch")
 
+    if ticket:
+        st.button(
+            "Continue to Holdings →",
+            key="costs_to_holdings",
+            type="primary",
+            on_click=goto,
+            args=("Holdings", ticket.ticker),
+        )
+
     st.divider()
     st.subheader("Mutual fund minimums")
     st.caption(
@@ -263,18 +346,31 @@ def render_costs() -> None:
 
 def render_holdings() -> None:
     st.subheader("Holdings")
+    st.caption("Step 4 · Record the fill after your broker confirms it.")
     st.caption(
         "A book of what each person holds on each platform. It stays in output/holdings.json on this machine. "
+        "Marks are the latest NSE close from Yahoo Finance, or the latest fund NAV from mfapi.in. "
         "It does not place an order."
     )
     if "holdings" not in st.session_state:
         st.session_state.holdings = load_book(BOOK_PATH)
 
-    live, early = st.columns(2)
-    with live:
-        use_live = st.checkbox("Live marks", value=False)
-    with early:
-        inside_load = st.checkbox("Value fund exits inside the load window", value=True)
+    ticket = current_ticket()
+    if ticket:
+        st.info(
+            f"Recording **{ticket.ticker}** from your book: {ticket.shares} share(s) at about "
+            f"INR {ticket.last_price:,.2f}. Change the average price to your actual fill, including charges."
+        )
+        if not st.session_state.get("rec_live"):
+            st.warning(
+                "These prefilled numbers came from the sample market, not live NSE prices. "
+                "Enter the units and average price from your broker confirmation."
+            )
+    default_ticker = ticket.ticker.replace(".NS", "") if ticket else "RELIANCE"
+    default_units = float(ticket.shares) if ticket else 1.0
+    default_price = float(ticket.last_price) if ticket else 100.0
+
+    inside_load = st.checkbox("Value fund exits inside the load window", value=True)
 
     with st.form("add_holding"):
         holder, platform, kind = st.columns(3)
@@ -291,13 +387,13 @@ def render_holdings() -> None:
                 name = SCHEMES[picked].name
                 token = picked
             else:
-                token = st.text_input("Ticker", value="RELIANCE")
+                token = st.text_input("Ticker", value=default_ticker)
                 name = token
                 picked = token
         with units:
-            count = st.number_input("Units", min_value=0.001, value=1.0, step=1.0)
+            count = st.number_input("Units", min_value=0.001, value=default_units, step=1.0)
         with average:
-            paid = st.number_input("Average price", min_value=0.01, value=100.0, step=1.0)
+            paid = st.number_input("Average price", min_value=0.01, value=default_price, step=0.05)
         add, sample, clear = st.columns(3)
         with add:
             submitted = st.form_submit_button("Add holding", type="primary")
@@ -311,6 +407,7 @@ def render_holdings() -> None:
         try:
             holdings.append(Holding(person, desk, asset, token if asset == "equity" else picked, name, float(count), float(paid)))
             _store(holdings)
+            st.session_state.ticket_ticker = None
         except ValueError as exc:
             st.error(str(exc))
     if use_sample:
@@ -324,7 +421,7 @@ def render_holdings() -> None:
         st.info("The book is empty. Add a holding or load the sample.")
         return
 
-    marks = _marks(holdings, use_live)
+    marks = _marks(holdings)
     rows = []
     by_holder: dict[str, float] = {}
     for item in holdings:
@@ -344,6 +441,7 @@ def render_holdings() -> None:
                 "Open P&L": item.unrealized(mark),
                 "Exit cost": exit_cost,
                 "After exit": round(value - exit_cost, 2),
+                "Net P&L": round(value - exit_cost - item.invested(), 2),
             }
         )
     frame = pd.DataFrame(rows)
@@ -429,29 +527,52 @@ def _frame_for(frames: dict[str, pd.DataFrame], ticker: str, use_live: bool) -> 
     return history if not history.empty else None
 
 
-def _marks(holdings: list[Holding], use_live: bool) -> dict[tuple[str, str], float]:
+def _marks(holdings: list[Holding]) -> dict[tuple[str, str], float]:
+    """Mark every line at its live price. A line with no feed is marked at cost, and said so."""
     marks: dict[tuple[str, str], float] = {}
-    equities = [item.symbol for item in holdings if item.kind == "equity"]
-    live_prices: dict[str, float] = {}
-    if use_live and equities:
-        try:
-            downloaded = fetch_closes(equities)
-            live_prices = {key: float(frame["Close"].iloc[-1]) for key, frame in downloaded.items() if not frame.empty}
-        except Exception as exc:
-            st.warning(f"Live equity marks failed: {exc}")
-    sample = {key: float(frame["Close"].iloc[-1]) for key, frame in demo_frames().items()}
+    equities = sorted({item.symbol for item in holdings if item.kind == "equity"})
+    prices = _live_closes(tuple(equities)) if equities else {}
+    missing = [symbol for symbol in equities if _symbol_key(symbol) not in prices]
+    if missing:
+        st.warning(
+            "No live NSE price came back for "
+            + ", ".join(missing)
+            + ". Each of those lines is marked at its average price instead of a guess."
+        )
     for item in holdings:
         if item.kind == "equity":
-            marks[(item.kind, item.symbol)] = live_prices.get(item.symbol, sample.get(item.symbol, item.average_price))
+            marks[(item.kind, item.symbol)] = prices.get(_symbol_key(item.symbol), item.average_price)
             continue
-        if use_live:
-            fetched = fetch_nav(item.symbol)
-            if fetched is not None:
-                marks[(item.kind, item.symbol)] = fetched[0]
-                continue
-        sample_nav = SCHEMES[item.symbol].sample_nav if item.symbol in SCHEMES else None
-        marks[(item.kind, item.symbol)] = sample_nav if sample_nav is not None else item.average_price
+        fetched = _live_nav(item.symbol)
+        if fetched is not None:
+            marks[(item.kind, item.symbol)] = fetched[0]
+            continue
+        st.warning(f"No live NAV came back for {item.name}. That line is marked at its average price.")
+        marks[(item.kind, item.symbol)] = item.average_price
     return marks
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _live_closes(tickers: tuple[str, ...]) -> dict[str, float]:
+    """Latest NSE close for each ticker, keyed by bare symbol. Empty when the feed is down."""
+    try:
+        frames = fetch_closes(list(tickers))
+    except Exception:
+        return {}
+    return {
+        _symbol_key(key): float(frame["Close"].iloc[-1])
+        for key, frame in frames.items()
+        if not frame.empty and "Close" in frame.columns
+    }
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _live_nav(code: str) -> tuple[float, str] | None:
+    return fetch_nav(code)
+
+
+def _symbol_key(ticker: str) -> str:
+    return ticker.replace(".NS", "").replace(".BO", "").upper()
 
 
 def _exit_cost(item: Holding, value: float, inside_load: bool) -> float:
@@ -465,8 +586,14 @@ def _exit_cost(item: Holding, value: float, inside_load: bool) -> float:
 
 
 def _watch_prices(symbols: list[str]) -> dict[str, float]:
-    sample = {key: float(frame["Close"].iloc[-1]) for key, frame in demo_frames().items()}
-    return {symbol: sample[symbol] for symbol in symbols if symbol in sample}
+    if not symbols:
+        return {}
+    prices = _live_closes(tuple(sorted({symbol for symbol in symbols})))
+    quoted = {symbol: prices[_symbol_key(symbol)] for symbol in symbols if _symbol_key(symbol) in prices}
+    if len(quoted) < len(symbols):
+        missing = sorted({symbol for symbol in symbols if _symbol_key(symbol) not in prices})
+        st.warning("No live NSE price came back for " + ", ".join(missing) + ". Those rows show no mark.")
+    return quoted
 
 
 def _store_watch(rows: list[Watch]) -> None:

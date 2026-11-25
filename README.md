@@ -32,7 +32,7 @@
 
 ## A session on the desk
 
-The sidebar opens on **Home**. The clock says whether the NSE cash session is in the regular 9:15 to 15:30 IST window, on a weekend, or on a holiday from the list in the project. Under that, the holdings file is marked up: invested amount, current value, open result, and the largest line. If one name is a quarter or more of the marked book, the page says so. A watchlist underneath stores a price above and a price below, and checks them when the page opens. The file stays on this machine.
+The sidebar opens on **Home**. The clock says whether the NSE cash session is in the regular 9:15 to 15:30 IST window, on a weekend, or on a holiday from the list in the project. A four-step card links to the flow, and opens by itself while the book is empty. Under that, the holdings file is marked up: invested amount, current value, open result, and the largest line. If one name is a quarter or more of the marked book, the page says so. A watchlist underneath stores a price above and a price below, and checks them when the page opens. The file stays on this machine.
 
 <img src="assets/readme/home.png" alt="Home: session clock, mix of the book, and the watchlist" width="100%">
 
@@ -41,6 +41,8 @@ The sidebar opens on **Home**. The clock says whether the NSE cash session is in
 A name lands in the sleeve with the higher score. A tie stays in the investment sleeve. The trading sleeve is a 15-day idea: the stop sits between 4% and 12% under the last price, and the target is twice that distance above it. The investment sleeve is a 180-day idea: the stop sits between 8% and 20%, and the target is 20% above the last price. Shares are a whole number, so the cash on the page is the rupees that did not buy a share, not a rounded weight.
 
 A name with a 60-day return worse than −8% and a drawdown worse than −12% is listed as avoid, up to three names, with zero weight. When the book has room, it takes one name from a sector and skips the next name in that same sector.
+
+The desk is arranged as one flow: **1 Recommendations → 2 Testing Lab → 3 Costs → your broker app → 4 Holdings**. The sidebar keeps that order and Home carries a four-step card. A whole share that costs more than its slice of the book is left out rather than sized to zero. The page names every left-out stock, its one-share price, and the capital that would carry it, so a small capital does not look like a one-name recommendation. The **Testing Lab** opens on a Walkthrough tab with the chosen ticker already selected; it runs one historical backtest and prints a plain pass or fail before the ticket goes to Costs. Costs then prefills the buy value from the book, and Holdings prefills the ticker, units, and last price so the fill can be recorded with the real average.
 
 <img src="assets/readme/book.png" alt="Recommendation book: cash, regime, and sized buys" width="100%">
 
@@ -66,7 +68,7 @@ Under the equity card, four direct-plan funds are listed with a working expense 
 
 <img src="assets/readme/holdings.png" alt="Holdings by person and platform" width="88%">
 
-The same dashboard continues into the older trading screens: market pulse, a news hub, a strategy scanner, deep analysis, a portfolio hub, a performance report, a testing lab, and an actions hub. Those screens are where the regime engine, the paper book, and the Shoonya login live.
+The same dashboard continues into the older trading screens: market pulse, a news hub, a strategy scanner, deep analysis, a portfolio hub, a performance report, and an actions hub. Those screens are where the regime engine, the paper book, and the Shoonya login live. The Testing Lab also keeps the deeper walk-forward, portfolio, Monte Carlo, and compare tabs for readers who want more than the one-click walkthrough.
 
 ## What the numbers are doing
 

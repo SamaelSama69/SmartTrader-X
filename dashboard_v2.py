@@ -42,6 +42,7 @@ from utils.sentiment_db import SentimentDB
 from utils.testing_engine import TestingEngine
 from utils.strategy_gatekeeper import StrategyGatekeeper
 from recommender.desk import render_costs, render_holdings, render_home, render_live_desk
+from recommender.nav import goto
 from recommender.view import render_recommendations
 
 # --- CONFIGURATION ---
@@ -54,6 +55,14 @@ st.set_page_config(
 
 # --- SESSION STATE INITIALIZATION ---
 def init_session_state():
+    if 'nav' not in st.session_state:
+        st.session_state.nav = "Home"
+    if 'lab_ticker' not in st.session_state:
+        st.session_state.lab_ticker = None
+    if 'ticket_ticker' not in st.session_state:
+        st.session_state.ticket_ticker = None
+    if 'walkthrough_result' not in st.session_state:
+        st.session_state.walkthrough_result = None
     if 'shoonya' not in st.session_state:
         st.session_state.shoonya = None  # Only init when user explicitly connects
     if 'risk_mgr' not in st.session_state:
@@ -177,20 +186,41 @@ def render_profit_metric(label, value, delta=None):
     """, unsafe_allow_html=True)
 
 # --- COMPONENTS ---
+NAV_OPTIONS = [
+    "Home",
+    "Recommendations",
+    "🧪 Testing Lab",
+    "Costs",
+    "Holdings",
+    "Live Desk",
+    "Market Pulse", "News Hub", "Strategy Scanner", "Deep Analysis",
+    "Portfolio Hub", "Performance Report",
+    "Actions Hub", "Log Viewer", "Help & Guides",
+]
+NAV_LABELS = {
+    "Home": "🏠 Home (book overview)",
+    "Recommendations": "1 · Recommendations",
+    "🧪 Testing Lab": "2 · Testing Lab (walkthrough)",
+    "Costs": "3 · Costs",
+    "Holdings": "4 · Holdings",
+}
+
+
 def render_sidebar(bot_data):
     with st.sidebar:
         st.title("SmartTrader Pro")
-        menu = st.radio("Navigation", [
-            "Home",
-            "Recommendations",
-            "Live Desk", "Costs", "Holdings",
-            "Market Pulse", "News Hub", "Strategy Scanner", "Deep Analysis",
-            "Portfolio Hub", "Performance Report",
-            "🧪 Testing Lab",
-            "Actions Hub", "Log Viewer", "Help & Guides"
-        ])
+        st.caption("For a new trade: 1 Recommendations → 2 Testing Lab → 3 Costs → 4 Holdings.")
+        if st.session_state.get("nav") not in NAV_OPTIONS:
+            st.session_state.nav = "Home"
+        menu = st.radio(
+            "Navigation",
+            NAV_OPTIONS,
+            key="nav",
+            format_func=lambda key: NAV_LABELS.get(key, key),
+        )
         st.divider()
         st.subheader("Broker (Shoonya)")
+        st.caption("Optional for the four-step flow; only the live-trading screens use it.")
         if st.session_state.shoonya is None:
             if st.button("Connect Shoonya 🔌"):
                 st.session_state.shoonya = ShoonyaBroker()
@@ -213,8 +243,12 @@ def render_sidebar(bot_data):
             st.metric("Tests Passed", f"{gk_sum['passed']}/{gk_sum['total_tests']}")
             if gk_sum['failed'] > 0:
                 st.warning(f"{gk_sum['failed']} strategy/ticker pairs failed validation")
-            if st.button("Go to Testing Lab", key="sidebar_goto_lab"):
-                st.info("Select '🧪 Testing Lab' in the menu above")
+            st.button(
+                "Go to Testing Lab",
+                key="sidebar_goto_lab",
+                on_click=goto,
+                args=("🧪 Testing Lab",),
+            )
 
         if st.button("Sync Risk Monitor 🔄", width="stretch"):
             pos = st.session_state.paper_mgr.get_open_positions()
@@ -753,6 +787,7 @@ def render_testing_lab():
     gatekeeper: StrategyGatekeeper = st.session_state.gatekeeper
 
     st.subheader("🧪 Strategy Testing Lab")
+    st.caption("Step 2 · Run the walkthrough on a name before you price or place the ticket.")
 
     # --- Gatekeeper summary banner ---
     gk_summary = gatekeeper.summary()
@@ -761,6 +796,10 @@ def render_testing_lab():
     b2.metric("✅ Passed", gk_summary["passed"], delta=None)
     b3.metric("❌ Failed", gk_summary["failed"], delta=None)
     b4.metric("Pass Rate", f"{gk_summary['pass_rate']:.0f}%")
+    st.caption(
+        "This banner is the project's past validation history, not your current book. "
+        "Your walkthrough result appears inside the Walkthrough tab below."
+    )
 
     st.divider()
 
@@ -793,8 +832,19 @@ def render_testing_lab():
                 POPULAR_INDIAN_STOCKS.get("mid_cap", [])
             )))
             ticker_options = [t + ".NS" for t in ticker_list]
-            
-        ticker = st.selectbox("Ticker", options=ticker_options, index=ticker_options.index("RELIANCE.NS") if "RELIANCE.NS" in ticker_options else 0)
+        if not ticker_options:
+            ticker_options = ["RELIANCE.NS"]
+
+        preferred = st.session_state.get("lab_ticker")
+        if preferred and preferred not in ticker_options:
+            preferred = f"{preferred}.NS" if f"{preferred}.NS" in ticker_options else None
+        default_ticker = (
+            ticker_options.index(preferred)
+            if preferred in ticker_options
+            else (ticker_options.index("RELIANCE.NS") if "RELIANCE.NS" in ticker_options else 0)
+        )
+        ticker = st.selectbox("Ticker", options=ticker_options, index=default_ticker)
+        st.session_state.lab_ticker = ticker
 
     with ctrl3:
         days_options = {"6 months": 180, "1 year": 365, "2 years": 730, "3 years": 1095}
@@ -816,10 +866,12 @@ def render_testing_lab():
         st.session_state.port_result = None
         st.session_state.mc_result = None
         st.session_state.cmp_result = None
+        st.session_state.walkthrough_result = None
         st.session_state.last_controls = current_controls
 
     # --- Test type tabs ---
     tabs = st.tabs([
+        "🧭 Walkthrough",
         "📈 Single Backtest",
         "🔁 Walk-Forward",
         "💼 Portfolio Sim",
@@ -830,6 +882,10 @@ def render_testing_lab():
 
     # ─────────────────────────────────────────────────────────── TAB 1
     with tabs[0]:
+        _render_walkthrough_tab(engine, selected_strategy, ticker, days, selected_period)
+
+    # ─────────────────────────────────────────────────────────── TAB 2
+    with tabs[1]:
         st.markdown("**Single-ticker historical backtest.** Tests one strategy on one stock.")
         force = st.checkbox("Force re-run (ignore cache)", key="force_single")
         if st.button("▶ Run Backtest", type="primary", key="run_single"):
@@ -844,8 +900,8 @@ def render_testing_lab():
             else:
                 _render_single_result(result)
 
-    # ─────────────────────────────────────────────────────────── TAB 2
-    with tabs[1]:
+    # ─────────────────────────────────────────────────────────── TAB 3
+    with tabs[2]:
         st.markdown("**Walk-forward validation.** Out-of-sample testing across multiple folds. The most reliable overfitting check.")
         c1, c2 = st.columns(2)
         train_bars = c1.number_input("Training bars", min_value=60, max_value=500, value=180)
@@ -867,8 +923,8 @@ def render_testing_lab():
             else:
                 _render_walk_forward_result(wf_result)
 
-    # ─────────────────────────────────────────────────────────── TAB 3
-    with tabs[2]:
+    # ─────────────────────────────────────────────────────────── TAB 4
+    with tabs[3]:
         st.markdown("**Portfolio simulation.** Runs the strategy on a basket of stocks simultaneously with capital constraints.")
         portfolio_tickers = st.multiselect(
             "Portfolio tickers",
@@ -893,8 +949,8 @@ def render_testing_lab():
             else:
                 _render_portfolio_result(port_result)
 
-    # ─────────────────────────────────────────────────────────── TAB 4
-    with tabs[3]:
+    # ─────────────────────────────────────────────────────────── TAB 5
+    with tabs[4]:
         st.markdown("**Monte Carlo simulation.** Shuffles trade order 500 times to show return distribution. Requires a completed single backtest first.")
         n_sims = st.slider("Number of simulations", 100, 2000, 500, step=100)
         force_mc = st.checkbox("Force re-run", key="force_mc")
@@ -913,8 +969,8 @@ def render_testing_lab():
             else:
                 _render_monte_carlo_result(mc_result)
 
-    # ─────────────────────────────────────────────────────────── TAB 5
-    with tabs[4]:
+    # ─────────────────────────────────────────────────────────── TAB 6
+    with tabs[5]:
         st.markdown("**Compare all strategies** on the same ticker. Ranks by Sharpe ratio.")
         force_cmp = st.checkbox("Force re-run all", key="force_cmp")
         if st.button("▶ Compare All Strategies", type="primary", key="run_cmp"):
@@ -939,8 +995,8 @@ def render_testing_lab():
             else:
                 _render_comparison_result(cmp_result)
 
-    # ─────────────────────────────────────────────────────────── TAB 6
-    with tabs[5]:
+    # ─────────────────────────────────────────────────────────── TAB 7
+    with tabs[6]:
         st.markdown("**All previous test results** stored on disk.")
         all_results = engine.list_results()
         if not all_results:
@@ -985,11 +1041,105 @@ def _verdict_badge(verdict: dict):
             col.metric(label, "✅ Pass" if ok else "❌ Fail")
 
 
-def _render_single_result(r: dict):
+def _render_walkthrough_tab(engine, strategy: str, ticker: str, days: int, period_label: str):
+    """Plain-language test-first step for a new investor."""
+    st.markdown("**Step 2 · Walkthrough.** Test the idea against its own history before you spend money.")
+    st.caption(
+        "This downloads the last "
+        f"{period_label} for {ticker} and runs the {strategy.replace('_', ' ')} strategy on it. "
+        "A historical pass is evidence, not a promise."
+    )
+
+    book = st.session_state.get("rec_book")
+    buys = [item for item in getattr(book, "recommendations", []) if item.action == "buy"] if book else []
+    if buys:
+        names = ", ".join(item.ticker for item in buys)
+        if any(item.ticker == ticker for item in buys):
+            st.success(f"{ticker} is from your Recommendations book. Test it before you buy.")
+        else:
+            st.info(f"This ticker is not in the current book. The book names are: {names}.")
+        st.caption("Switch to another name from the book:")
+        picks = st.columns(min(len(buys), 6))
+        for index, item in enumerate(buys):
+            picks[index % len(picks)].button(
+                item.ticker.replace(".NS", ""),
+                key=f"wf_pick_{item.ticker}",
+                width="stretch",
+                on_click=goto,
+                args=("🧪 Testing Lab", item.ticker),
+            )
+    else:
+        st.info("No recommendation book yet. Build one on Recommendations (step 1), or test any ticker here.")
+
+    left, right = st.columns([3, 1])
+    left.markdown(f"**{ticker}** · **{strategy.replace('_', ' ').title()}** · **last {period_label}**")
+    force = right.checkbox("Force re-run", key="force_walkthrough")
+
+    if st.button("▶ Run walkthrough", type="primary", key="run_walkthrough"):
+        with st.spinner(f"Testing {ticker} over the last {period_label}..."):
+            st.session_state.walkthrough_result = engine.run_single_backtest(
+                strategy, ticker, days, force=force
+            )
+
+    result = st.session_state.get("walkthrough_result")
+    if not result:
+        return
+    if "error" in result:
+        st.error(f"Walkthrough failed: {result['error']}")
+        return
+
+    verdict = result.get("verdict", {})
+    checks = verdict.get("checks", {})
+    score = verdict.get("score", "?")
+    if verdict.get("pass"):
+        st.success(f"PASS — {ticker} passed {score} of the four checks on this history.")
+    else:
+        st.error(f"FAIL — {ticker} passed only {score} of the four checks on this history.")
+    if checks:
+        st.markdown(
+            "  \n".join(f"{'✅' if ok else '❌'} {label}" for label, ok in checks.items())
+        )
+    st.caption(
+        "A pass needs at least three of four checks. It means the strategy survived this history; "
+        "it does not mean the next trade will work."
+    )
+    if not verdict.get("pass"):
+        st.warning("Treat this as watch-only, not a buy. Try another name, or compare strategies before risking money.")
+
+    _render_single_result(result, show_verdict=False)
+
+    st.divider()
+    next_col, back_col = st.columns(2)
+    in_book = any(item.ticker == ticker for item in buys)
+    passed = bool(verdict.get("pass"))
+    if passed:
+        next_label = "Continue to Costs →" if in_book else "Open the Costs calculator →"
+    else:
+        next_label = "Review costs anyway →"
+    next_col.button(
+        next_label,
+        key="walkthrough_to_costs",
+        type="primary" if passed else "secondary",
+        width="stretch",
+        on_click=goto,
+        args=("Costs", ticker if in_book else None),
+    )
+    back_col.button(
+        "← Back to Recommendations",
+        key="walkthrough_to_recs",
+        type="primary" if not passed else "secondary",
+        width="stretch",
+        on_click=goto,
+        args=("Recommendations",),
+    )
+
+
+def _render_single_result(r: dict, show_verdict: bool = True):
     import plotly.graph_objects as go
 
     st.divider()
-    _verdict_badge(r.get("verdict", {}))
+    if show_verdict:
+        _verdict_badge(r.get("verdict", {}))
 
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Return",      f"{r.get('return_pct', 0):.1f}%")

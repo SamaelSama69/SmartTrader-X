@@ -13,6 +13,7 @@ import pandas as pd
 
 from recommender.models import (
     InvestorProfile,
+    LeftOut,
     NameScore,
     Recommendation,
     RecommendationBook,
@@ -90,7 +91,9 @@ def recommend(
     chosen = _select(scored, profile, policy)
     recommendations = [_size(row, sleeve, profile, policy, regime) for row, sleeve in chosen]
     recommendations.extend(_avoids(scored, {row.ticker for row, _ in chosen}, regime))
-    cash_amount = _allocate(recommendations, profile, policy["cash"])
+    cash_amount, dropped = _allocate(recommendations, profile, policy["cash"])
+    dropped_ids = {id(item) for item, _ in dropped}
+    recommendations = [item for item in recommendations if id(item) not in dropped_ids]
 
     notes = [
         "Research ranking only. This book does not place a broker order.",
@@ -98,6 +101,24 @@ def recommend(
     ]
     if regime == "BEAR_TREND":
         notes.append("A falling market raises cash and cuts the trading sleeve.")
+    for item, needed in dropped:
+        notes.append(
+            f"{item.ticker} was left out: one share costs INR {item.last_price:,.0f}, "
+            f"more than this book can put behind it at INR {profile.capital:,.0f}. "
+            f"About INR {needed:,.0f} of capital would carry it."
+        )
+    left_out = sorted(
+        (
+            LeftOut(
+                ticker=item.ticker,
+                sector=item.sector,
+                last_price=item.last_price,
+                capital_needed=needed,
+            )
+            for item, needed in dropped
+        ),
+        key=lambda row: row.capital_needed,
+    )
     return RecommendationBook(
         as_of=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         regime=regime,
@@ -106,6 +127,7 @@ def recommend(
         cash_amount=round(cash_amount, 2),
         recommendations=recommendations,
         notes=notes,
+        left_out=left_out,
     )
 
 
@@ -239,20 +261,39 @@ def _size(row: NameScore, sleeve: str, profile: InvestorProfile, policy: dict, r
     )
 
 
-def _allocate(recommendations: list[Recommendation], profile: InvestorProfile, cash_floor: float) -> float:
+def _allocate(
+    recommendations: list[Recommendation], profile: InvestorProfile, cash_floor: float
+) -> tuple[float, list[tuple[Recommendation, float]]]:
+    """Size whole shares and return cash left plus each name the capital cannot buy.
+
+    A dropped name carries the capital that would have bought it, so the page can
+    tell the investor how far short they are instead of showing a silent zero.
+    """
     buys = [item for item in recommendations if item.action == "buy"]
-    if buys:
+    cap = POLICIES[profile.risk]["max_weight"]
+    dropped: list[tuple[Recommendation, float]] = []
+    while buys:
         raw = np.array([max(item.score, 0.01) for item in buys], dtype=float)
-        weights = raw / raw.sum() * (1 - cash_floor)
-        cap = POLICIES[profile.risk]["max_weight"]
-        weights = np.minimum(weights, cap)
-        for item, weight in zip(buys, weights):
-            amount = profile.capital * float(weight)
-            shares = int(amount // item.last_price) if item.last_price else 0
-            item.shares = shares
-            item.amount = round(shares * item.last_price, 2)
-            item.weight = round(item.amount / profile.capital, 4)
-    return profile.capital - sum(item.amount for item in buys)
+        weights = np.minimum(raw / raw.sum() * (1 - cash_floor), cap)
+        poor = [
+            (item, float(weight))
+            for item, weight in zip(buys, weights)
+            if not item.last_price or profile.capital * float(weight) < item.last_price
+        ]
+        if not poor:
+            for item, weight in zip(buys, weights):
+                amount = profile.capital * float(weight)
+                shares = int(amount // item.last_price)
+                item.shares = shares
+                item.amount = round(shares * item.last_price, 2)
+                item.weight = round(item.amount / profile.capital, 4)
+            break
+        # Drop one name at a time and re-spread. Dropping every rich name at once
+        # can empty a book that would have carried most of its names after one cut.
+        item, weight = max(poor, key=lambda pair: pair[0].last_price / pair[1])
+        dropped.append((item, float(np.ceil(item.last_price / weight / 1000) * 1000)))
+        buys = [row for row in buys if row is not item]
+    return profile.capital - sum(item.amount for item in buys), dropped
 
 
 def _avoids(scored: list[NameScore], held: set[str], regime: str) -> list[Recommendation]:
