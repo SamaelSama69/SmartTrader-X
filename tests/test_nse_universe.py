@@ -123,16 +123,21 @@ def test_yahoo_price_download_is_batched_and_reports_progress(monkeypatch):
         on_progress=lambda done, total: progress.append((done, total)),
     )
 
-    assert requested_batches == [
+    assert sorted(requested_batches) == sorted([
         ["AAA.NS", "BBB.NS"],
         ["CCC.NS", "DDD.NS"],
         ["EEE.NS"],
-    ]
+    ], key=lambda batch: batch[0])
     assert sorted(frames) == ["AAA.NS", "BBB.NS", "CCC.NS", "DDD.NS", "EEE.NS"]
     assert progress == [(1, 3), (2, 3), (3, 3)]
 
 
-def test_incremental_history_starts_two_years_then_resumes_from_cached_last_date(tmp_path):
+def test_incremental_history_starts_two_years_then_resumes_from_cached_last_date(tmp_path, monkeypatch):
+    from recommender import price_store as price_store_module
+
+    monkeypatch.setattr(
+        price_store_module, "DEFAULT_DB_PATH", tmp_path / "temp-prices.sqlite3"
+    )
     calls = []
     dates = pd.date_range("2024-01-01", periods=3, freq="B")
 
@@ -148,11 +153,11 @@ def test_incremental_history_starts_two_years_then_resumes_from_cached_last_date
         }
 
     first = fetch_incremental_closes(
-        ["AAA.NS"], cache_dir=tmp_path, downloader=downloader,
+        ["AAA.NS"], downloader=downloader,
         today=pd.Timestamp("2024-01-03").date(),
     )
     second = fetch_incremental_closes(
-        ["AAA.NS"], cache_dir=tmp_path, downloader=downloader,
+        ["AAA.NS"], downloader=downloader,
         today=pd.Timestamp("2024-01-03").date(),
     )
 
@@ -161,3 +166,4 @@ def test_incremental_history_starts_two_years_then_resumes_from_cached_last_date
     assert len(first["AAA.NS"]) == 2
     assert len(second["AAA.NS"]) == 3
     assert not second["AAA.NS"].index.has_duplicates
+    assert len(calls) == 2

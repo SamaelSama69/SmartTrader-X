@@ -45,6 +45,7 @@ from recommender.desk import render_costs, render_holdings, render_home, render_
 from recommender.nav import goto, walkthrough_ticker_options
 from recommender.data import load_nse_equity_universe
 from utils.background_jobs import request as request_background_job
+from recommender.refresh import ensure_started as ensure_price_refresh
 from recommender.view import render_recommendations
 
 # --- CONFIGURATION ---
@@ -1434,6 +1435,8 @@ def main():
         request_background_job("news:sector-sentiment", fetch_sector_sentiment, ttl=900)
         request_background_job("market:nifty-history", fetch_stock_data, "^NSEI", ttl=300)
         request_background_job("market:nse-universe", fetch_analysis_universe, ttl=24 * 3600)
+        # Keep the recommendation CSV cache warm so a build does not wait on Yahoo.
+        ensure_price_refresh()
     bot_data = load_shared_bot_data(); menu = render_sidebar(bot_data); render_top_bar(bot_data)
     if menu == "Home": render_home()
     elif menu == "Recommendations": render_recommendations()

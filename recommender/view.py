@@ -2,21 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from uuid import uuid4
 
 from recommender.brief import BriefError, write_notes
 from recommender.costs import BROKERS, quote
-from recommender.data import (
-    demo_frames,
-    fetch_incremental_closes,
-    load_nse_equity_universe,
-    recommendation_tickers,
-    sector_map,
-)
+from recommender.data import demo_frames, fetch_incremental_closes, sector_map
+from recommender.data import load_nse_equity_universe, recommendation_tickers
 from recommender.engine import recommend
 from recommender.evaluation import evaluate_recommendations
 from recommender.ledger import load_book
@@ -24,42 +19,43 @@ from recommender.llm import configured, reachable
 from recommender.models import InvestorProfile
 from recommender.nav import goto
 from recommender.performance import summarize
+from recommender.refresh import (
+    ensure_started as ensure_price_refresh,
+    status as price_refresh_status,
+)
 from recommender.returns import estimate_exit_scenarios
-from utils.background_jobs import request as request_background_job
+
+logger = logging.getLogger(__name__)
 
 
-def _build_live_book(profile, platform, max_loss_pct, max_portfolio_loss_pct, full_market):
-    universe = load_nse_equity_universe()
-    tickers = recommendation_tickers(universe.symbols, full_market=full_market)
-    frames = fetch_incremental_closes(tickers)
-    usable_frames = {
-        ticker: frame
-        for ticker, frame in frames.items()
-        if "Close" in frame.columns and frame["Close"].dropna().size >= 61
-    }
-    if not usable_frames:
-        raise ValueError(
-            f"Price data arrived for {len(frames):,} symbols, but none had 61 usable closes."
+def _render_price_refresh_status() -> None:
+    """Tell the user the cache is warm, without making them wait for it."""
+    info = price_refresh_status()
+    if not info["enabled"]:
+        return
+    if info["last_cycle_at"] is None:
+        if info["last_error"]:
+            st.caption(f"Price cache warming will retry: {info['last_error']}")
+        else:
+            st.caption("Warming the NSE price cache in the background…")
+        return
+
+    minutes = (info["seconds_since_last_cycle"] or 0) // 60
+    if info.get("full_ready"):
+        coverage = f"all {info['universe_count']:,} listed names are warm"
+    elif info.get("default_ready"):
+        coverage = "the default recommendation universe is warm"
+    elif info["full_enabled"] and info["universe_count"]:
+        coverage = (
+            f"warming all listings ({info['full_cursor']:,}/"
+            f"{info['universe_count']:,} through the rotating queue)"
         )
-    book = recommend(
-        usable_frames,
-        profile,
-        sectors=sector_map(list(usable_frames)),
-        platform=platform,
-        max_loss_pct=max_loss_pct,
-        max_portfolio_loss_pct=max_portfolio_loss_pct,
-    )
-    return {
-        "book": book,
-        "listed_equity_count": universe.listed_equity_count,
-        "scanned_equity_count": len(tickers),
-        "price_history_count": len(frames),
-        "usable_history_count": len(usable_frames),
-        "fetched_at": universe.fetched_at,
-        "stale": universe.stale,
-        "series_counts": universe.series_counts,
-        "price_as_of": max(frame.index.max() for frame in usable_frames.values()),
-    }
+    else:
+        coverage = f"{info['last_symbols']:,} names refreshed"
+    text = f"Price cache: {coverage}; last cycle {minutes} min ago."
+    if info["last_error"]:
+        text += " Last refresh failed; the previous cache is still usable."
+    st.caption(text)
 
 
 def render_recommendations() -> None:
@@ -69,6 +65,7 @@ def render_recommendations() -> None:
         "price the ticket on Costs (step 3), place it in your broker app, and record it on Holdings (step 4). "
         "This page does not place orders."
     )
+    ensure_price_refresh()
     with st.expander("What the columns mean"):
         st.markdown(
             "- **Sleeve `trade`** — a 15-day idea. The stop sits 4–12% under the last price and the target is twice that distance above it.\n"
@@ -148,6 +145,17 @@ def render_recommendations() -> None:
         key="rec_broker",
     )
 
+    if live and full_market:
+        ensure_price_refresh(full_market=True)
+    _render_price_refresh_status()
+    refresh_info = price_refresh_status()
+    if live and full_market and not refresh_info.get("full_ready"):
+        st.info(
+            "The initial full-market history is warming in rotating batches. "
+            "Build book will use completed cached ticker histories; names still warming "
+            "are skipped and shown in the coverage count."
+        )
+
     profile = InvestorProfile(
         capital=float(amount),
         risk=risk_level,
@@ -157,7 +165,10 @@ def render_recommendations() -> None:
 
     if st.button("Build book", type="primary"):
         if live:
-            st.session_state.rec_build_job = str(uuid4())
+            st.session_state.rec_build_job = None
+            st.session_state.rec_build_applied = None
+            st.session_state.rec_build_error = None
+            ensure_price_refresh(full_market=bool(full_market))
             st.session_state.rec_build_input = (
                 profile, platform, max_loss_pct, max_portfolio_loss_pct, bool(full_market)
             )
@@ -190,47 +201,92 @@ def render_recommendations() -> None:
 
     job_key = st.session_state.get("rec_build_job")
     job_input = st.session_state.get("rec_build_input")
-    if job_key and job_input:
-        result, refreshing, job_error = request_background_job(
-            f"recommendations:{job_key}",
-            _build_live_book,
-            *job_input,
-            ttl=24 * 3600,
-        )
-        if refreshing:
-            st.info(
-                "Building recommendations in the background. You can navigate elsewhere; "
-                "the completed book will appear here when you return."
-            )
-        elif job_error:
-            st.error(f"NSE price download or recommendation build failed: {job_error}")
-        elif result and st.session_state.get("rec_build_applied") != job_key:
-            st.session_state.rec_book = result["book"]
-            st.session_state.rec_capital = float(job_input[0].capital)
-            st.session_state.rec_live = True
-            st.session_state.rec_full_market = bool(job_input[4])
-            st.session_state.rec_profile = job_input[0]
-            st.session_state.rec_broker_used = job_input[1]
-            st.session_state.rec_max_loss_pct = job_input[2] * 100
-            st.session_state.rec_max_portfolio_loss_pct = job_input[3] * 100
-            st.session_state.rec_build_limits = (job_input[2], job_input[3])
-            st.session_state.rec_price_as_of = result["price_as_of"]
-            st.session_state.rec_universe_snapshot = {
-                key: result[key]
-                for key in (
-                    "listed_equity_count", "scanned_equity_count",
-                    "price_history_count", "usable_history_count",
-                    "fetched_at", "stale", "series_counts",
+    if job_input and st.session_state.get("rec_build_applied") != job_key:
+        requested_profile, requested_platform, requested_loss, requested_portfolio_loss, requested_full = job_input
+        requested_tickers = None
+        requested_universe = None
+        cached_frames = {}
+        cache_ready = False
+        if live:
+            try:
+                requested_universe = load_nse_equity_universe()
+                requested_tickers = recommendation_tickers(
+                    requested_universe.symbols, full_market=bool(requested_full)
                 )
-            }
-            st.session_state.rec_build_applied = job_key
+                cached_frames = fetch_incremental_closes(
+                    requested_tickers, skip_fresh=True
+                )
+                cache_ready = bool(cached_frames) and any(
+                    "Close" in frame and frame["Close"].dropna().size >= 61
+                    for frame in cached_frames.values()
+                )
+            except Exception:
+                logger.exception("Could not read refreshed price cache")
+        if live and requested_universe is not None and cache_ready:
+            try:
+                usable_frames = {
+                    ticker: frame
+                    for ticker, frame in cached_frames.items()
+                    if "Close" in frame and frame["Close"].dropna().size >= 61
+                }
+                cached_book = recommend(
+                    usable_frames,
+                    requested_profile,
+                    sectors=sector_map(list(usable_frames)),
+                    platform=requested_platform,
+                    max_loss_pct=requested_loss,
+                    max_portfolio_loss_pct=requested_portfolio_loss,
+                )
+                st.session_state.rec_book = cached_book
+                st.session_state.rec_capital = float(requested_profile.capital)
+                st.session_state.rec_live = True
+                st.session_state.rec_full_market = bool(requested_full)
+                st.session_state.rec_profile = requested_profile
+                st.session_state.rec_broker_used = requested_platform
+                st.session_state.rec_max_loss_pct = requested_loss * 100
+                st.session_state.rec_max_portfolio_loss_pct = requested_portfolio_loss * 100
+                st.session_state.rec_build_limits = (requested_loss, requested_portfolio_loss)
+                st.session_state.rec_price_as_of = max(
+                    frame.index.max() for frame in usable_frames.values()
+                )
+                st.session_state.rec_universe_snapshot = {
+                    "listed_equity_count": requested_universe.listed_equity_count,
+                    "scanned_equity_count": len(requested_tickers),
+                    "price_history_count": len(cached_frames),
+                    "usable_history_count": len(usable_frames),
+                    "fetched_at": requested_universe.fetched_at,
+                    "stale": requested_universe.stale,
+                    "series_counts": requested_universe.series_counts,
+                }
+                st.session_state.rec_build_applied = job_key
+                job_key = None
+                st.session_state.rec_build_job = None
+                st.session_state.rec_build_input = None
+                st.session_state.rec_build_error = (
+                    None if len(cached_frames) == len(requested_tickers)
+                    else (
+                        f"{len(requested_tickers) - len(cached_frames):,} ticker histories "
+                        "are still missing; only cached names were ranked."
+                    )
+                )
+            except (ValueError, KeyError) as exc:
+                st.error(f"Could not build recommendations from cached prices: {exc}")
 
-    if job_key and st.session_state.get("rec_build_applied") == job_key:
-        st.success("Background recommendation build complete.")
+    job_key = st.session_state.get("rec_build_job")
+    job_input = st.session_state.get("rec_build_input")
+    if job_input and st.session_state.get("rec_build_applied") != job_key:
+        st.info(
+            "Warming missing ticker history in the shared SQLite cache. "
+            "Build again after the background refresh to rank additional names."
+        )
+
+    if st.session_state.get("rec_build_error"):
+        st.warning(st.session_state.rec_build_error)
+        st.session_state.rec_build_error = None
 
     book = st.session_state.get("rec_book")
     if book is None:
-        if job_key:
+        if job_input:
             return
         st.info("Set the profile, then build the book. Live NSE prices are on by default; turn them off only for a sample demonstration.")
         return

@@ -7,19 +7,29 @@ correct way to compute VWAP for Indian intraday trading.
 """
 
 import logging
-import pandas as pd
-import numpy as np
-import pytz
-import yfinance as yf
-logger = logging.getLogger(__name__)
-try:
-    import vectorbt as vbt
-    VBT_AVAILABLE = True
-except ImportError:
-    VBT_AVAILABLE = False
-    logger.debug("vectorbt not installed — using manual indicator calculation")
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, date
+
+import numpy as np
+import pandas as pd
+import pytz
+import yfinance as yf
+
+logger = logging.getLogger(__name__)
+
+
+def _vectorbt():
+    """Import vectorbt only when an indicator actually asks for it.
+
+    vectorbt pulls in numba and scipy, which costs tens of seconds on a cold
+    start. Most dashboard pages never call the RSI/MACD helpers that use it.
+    """
+    try:
+        import vectorbt as vbt
+    except ImportError:
+        logger.debug("vectorbt not installed — using manual indicator calculation")
+        return None
+    return vbt
 
 
 def get_intraday_data(ticker: str, interval: str = '5m', days: int = 5) -> pd.DataFrame:
@@ -267,7 +277,8 @@ def calculate_rsi(df: pd.DataFrame, period: int = 14) -> pd.Series:
     """RSI using vectorbt if available, else manual calculation"""
     if df.empty or 'Close' not in df.columns:
         return pd.Series(index=df.index, dtype=float)
-    if VBT_AVAILABLE:
+    vbt = _vectorbt()
+    if vbt is not None:
         rsi = vbt.RSI.run(df['Close'], window=period)
         return rsi.rsi
     # Manual RSI calculation
@@ -283,7 +294,8 @@ def calculate_macd(df: pd.DataFrame, fast: int = 12, slow: int = 26, signal: int
     """MACD using vectorbt if available, else manual calculation"""
     if df.empty or 'Close' not in df.columns:
         return pd.DataFrame(index=df.index)
-    if VBT_AVAILABLE:
+    vbt = _vectorbt()
+    if vbt is not None:
         macd = vbt.MACD.run(df['Close'], fast_window=fast, slow_window=slow, signal_window=signal)
         return pd.DataFrame({
             'macd': macd.macd,

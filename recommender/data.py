@@ -8,10 +8,15 @@ history is sourced from Yahoo Finance and may be unavailable for some symbols.
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as clock_time, timedelta, timezone
 from io import StringIO
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -24,6 +29,22 @@ NSE_EQUITY_SERIES = frozenset({"EQ", "BE", "BZ"})
 NSE_UNIVERSE_CACHE = Path(".cache") / "nse_equity_universe.json"
 NSE_UNIVERSE_TTL = timedelta(hours=24)
 PRICE_HISTORY_CACHE = Path(".cache") / "price_history"
+
+IST = ZoneInfo("Asia/Kolkata")
+# Daily bars for the current session only become final after the close. A small
+# buffer keeps the refresher from re-requesting a bar Yahoo has not published yet.
+SESSION_SETTLE_TIME = clock_time(16, 0)
+DOWNLOAD_BATCH_SIZE = max(1, int(os.getenv("SMARTTRADER_DOWNLOAD_BATCH_SIZE", "100")))
+DOWNLOAD_WORKERS = max(1, int(os.getenv("SMARTTRADER_DOWNLOAD_WORKERS", "4")))
+PRICE_CACHE_RETRY_SECONDS = 600
+PRICE_REQUEST_GAP_SECONDS = max(
+    0.0, float(os.getenv("SMARTTRADER_YAHOO_REQUEST_GAP_SECONDS", "0.25"))
+)
+_yahoo_request_lock = threading.Lock()
+_yahoo_last_request_at = 0.0
+_sqlite_price_lock = threading.RLock()
+_worker_slot = threading.Semaphore(DOWNLOAD_WORKERS)
+_worker_slot_capacity = DOWNLOAD_WORKERS
 
 
 @dataclass(frozen=True)
@@ -174,7 +195,7 @@ def demo_frames() -> dict[str, pd.DataFrame]:
 def fetch_closes(
     tickers: list[str] | None = None,
     period: str = "6mo",
-    batch_size: int = 100,
+    batch_size: int = DOWNLOAD_BATCH_SIZE,
     on_progress=None,
 ) -> dict[str, pd.DataFrame]:
     """Download adjusted closes in batches; symbols without suffix are NSE.
@@ -183,50 +204,201 @@ def fetch_closes(
     Yahoo Finance request. Failed symbols are omitted and reported by the caller
     through the difference between requested and returned symbols.
     """
-    import yfinance as yf
-
     requested = tickers or DEFAULT_UNIVERSE
     symbols = [_nse(ticker) for ticker in requested]
-    frames: dict[str, pd.DataFrame] = {}
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
     batches = [symbols[start:start + batch_size] for start in range(0, len(symbols), batch_size)]
-    for index, batch in enumerate(batches, start=1):
-        try:
-            downloaded = yf.download(
-                batch,
-                period=period,
-                auto_adjust=True,
-                progress=False,
-                group_by="ticker",
-                threads=True,
-            )
-        except Exception:
+    fetch = lambda batch: _download_period_batch(batch, period)
+    frames: dict[str, pd.DataFrame] = {}
+    completed = 0
+    worker_count = min(DOWNLOAD_WORKERS, len(batches)) if batches else 1
+    if not batches:
+        return frames
+    if worker_count > 1:
+        with ThreadPoolExecutor(
+            max_workers=DOWNLOAD_WORKERS, thread_name_prefix="price-period"
+        ) as pool:
+            futures = {
+                pool.submit(_download_period_batch_guarded, batch, period): batch
+                for batch in batches
+            }
+            for future in as_completed(futures):
+                frames.update(future.result())
+                completed += 1
+                if on_progress:
+                    on_progress(completed, len(batches))
+    else:
+        for batch in batches:
+            frames.update(fetch(batch))
+            completed += 1
             if on_progress:
-                on_progress(index, len(batches))
-            continue
-        if downloaded is not None and not downloaded.empty:
-            if isinstance(downloaded.columns, pd.MultiIndex):
-                first_level = downloaded.columns.get_level_values(0)
-                last_level = downloaded.columns.get_level_values(-1)
-                for symbol in batch:
-                    if symbol in first_level:
-                        frame = downloaded[symbol]
-                    elif symbol in last_level:
-                        frame = downloaded.xs(symbol, axis=1, level=-1)
-                    else:
-                        continue
-                    if "Close" in frame.columns:
-                        frame = frame.dropna(subset=["Close"])
-                        if not frame.empty:
-                            frames[symbol] = frame
-            elif len(batch) == 1 and "Close" in downloaded.columns:
-                frame = downloaded.dropna(subset=["Close"])
-                if not frame.empty:
-                    frames[batch[0]] = frame
-        if on_progress:
-            on_progress(index, len(batches))
+                on_progress(completed, len(batches))
     return frames
+
+
+def _download_period_batch(
+    tickers: list[str], period: str
+) -> dict[str, pd.DataFrame]:
+    """Download and flatten one yfinance period request."""
+    import yfinance as yf
+
+    if not tickers:
+        return {}
+    try:
+        _wait_for_yahoo_slot()
+        downloaded = yf.download(
+            tickers,
+            period=period,
+            auto_adjust=True,
+            progress=False,
+            group_by="ticker",
+            threads=True,
+        )
+    except Exception:
+        return {}
+    if downloaded is None or downloaded.empty:
+        return {}
+    frames: dict[str, pd.DataFrame] = {}
+    if isinstance(downloaded.columns, pd.MultiIndex):
+        first_level = downloaded.columns.get_level_values(0)
+        last_level = downloaded.columns.get_level_values(-1)
+        for symbol in tickers:
+            if symbol in first_level:
+                frame = downloaded[symbol]
+            elif symbol in last_level:
+                frame = downloaded.xs(symbol, axis=1, level=-1)
+            else:
+                continue
+            if "Close" in frame.columns:
+                frame = frame.dropna(subset=["Close"])
+                if not frame.empty:
+                    frames[symbol] = frame
+    elif len(tickers) == 1 and "Close" in downloaded.columns:
+        frame = downloaded.dropna(subset=["Close"])
+        if not frame.empty:
+            frames[tickers[0]] = frame
+    return frames
+
+
+def _download_period_batch_guarded(tickers: list[str], period: str):
+    slot = _acquire_download_slot()
+    try:
+        return _download_period_batch(tickers, period)
+    finally:
+        slot.release()
+
+
+def latest_completed_session(now: datetime | date | None = None) -> date:
+    """Most recent NSE session whose daily bar should be available.
+
+    ``now`` may be a timezone-aware datetime (evaluated in IST) or a date, which
+    is treated as end-of-day. Exchange holidays are not modelled: a holiday has
+    no bar, so the refresher simply retries later. Weekends roll back to Friday.
+    """
+    if now is None:
+        moment = datetime.now(IST)
+    elif isinstance(now, datetime):
+        moment = now if now.tzinfo else now.replace(tzinfo=IST)
+        moment = moment.astimezone(IST)
+    else:
+        moment = datetime.combine(now, clock_time(23, 59), tzinfo=IST)
+
+    day = moment.date()
+    if moment.weekday() >= 5:
+        day -= timedelta(days=moment.weekday() - 4)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        return day
+    if moment.time() < SESSION_SETTLE_TIME:
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+    return day
+
+
+def _frame_last_session(frame: pd.DataFrame) -> date | None:
+    if frame is None or frame.empty or not isinstance(frame.index, pd.DatetimeIndex):
+        return None
+    last = frame.index.max()
+    if last.tzinfo is not None:
+        # Keep the exchange's wall-clock date; converting to UTC can move a
+        # midnight-IST bar onto the previous calendar day.
+        last = last.tz_localize(None)
+    return last.date()
+
+
+def _recently_written(path: Path, seconds: float) -> bool:
+    try:
+        return (time.time() - path.stat().st_mtime) < seconds
+    except OSError:
+        return False
+
+
+def _chunks(items: list[str], size: int):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def _fetch_chunk(fetch, chunk: list[str], start: str, end: str) -> dict[str, pd.DataFrame]:
+    """Download one chunk, retrying once on a transient failure."""
+    try:
+        return fetch(chunk, start, end) or {}
+    except Exception:
+        time.sleep(0.5)
+        try:
+            _wait_for_yahoo_slot()
+            return fetch(chunk, start, end) or {}
+        except Exception:
+            return {}
+
+
+def _fetch_chunk_guarded(fetch, chunk: list[str], start: str, end: str):
+    slot = _acquire_download_slot()
+    try:
+        _wait_for_yahoo_slot()
+        return _fetch_chunk(fetch, chunk, start, end)
+    finally:
+        slot.release()
+
+
+def _wait_for_yahoo_slot() -> None:
+    """Bound aggregate Yahoo request rate even with concurrent batch workers."""
+    global _yahoo_last_request_at
+    with _yahoo_request_lock:
+        while True:
+            now = time.monotonic()
+            delay = PRICE_REQUEST_GAP_SECONDS - (now - _yahoo_last_request_at)
+            if delay <= 0:
+                _yahoo_last_request_at = now
+                return
+            time.sleep(delay)
+
+
+def _acquire_download_slot():
+    global _worker_slot, _worker_slot_capacity
+    if DOWNLOAD_WORKERS != _worker_slot_capacity:
+        with _yahoo_request_lock:
+            if DOWNLOAD_WORKERS != _worker_slot_capacity:
+                _worker_slot = threading.Semaphore(DOWNLOAD_WORKERS)
+                _worker_slot_capacity = DOWNLOAD_WORKERS
+    _worker_slot.acquire()
+    return _worker_slot
+
+
+def _write_cache_atomic(path: Path, frame: pd.DataFrame) -> None:
+    """Write through a unique temp file so readers never see a partial CSV."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        frame.to_csv(tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def fetch_incremental_closes(
@@ -235,48 +407,220 @@ def fetch_incremental_closes(
     downloader=None,
     today: date | None = None,
     on_progress=None,
+    *,
+    batch_size: int = DOWNLOAD_BATCH_SIZE,
+    max_workers: int = DOWNLOAD_WORKERS,
+    skip_fresh: bool = True,
+    min_retry_seconds: float = 0.0,
 ) -> dict[str, pd.DataFrame]:
-    """Load two years of cached OHLCV and request only dates after each cache."""
-    import yfinance as yf
+    """Load stored OHLCV and request only dates after each cache.
 
+    Symbols whose cache already ends on the latest completed session are returned
+    without a network call. ``min_retry_seconds`` throttles retries for a stale
+    symbol that was just attempted (used by the background refresher). Chunks are
+    downloaded concurrently, with yfinance's own threading inside each chunk.
+    SQLite is the durable source. ``cache_dir`` additionally writes a CSV mirror
+    for compatibility and deterministic tests.
+    """
+    from recommender.price_store import PriceStore
+
+    store = PriceStore()
     directory = cache_dir or PRICE_HISTORY_CACHE
-    current_day = today or datetime.now().date()
+    moment = datetime.now(IST)
+    current_day = today or moment.date()
+    expected = latest_completed_session(today if today is not None else moment)
     symbols = list(dict.fromkeys(_nse(ticker) for ticker in tickers))
+    if not symbols:
+        return {}
     cached: dict[str, pd.DataFrame] = {}
     starts: dict[str, list[str]] = {}
-    for symbol in symbols:
-        path = directory / f"{symbol.replace('^', '_')}.csv"
-        try:
-            frame = pd.read_csv(path, index_col=0, parse_dates=True)
-            if not frame.empty and "Close" in frame.columns:
-                cached[symbol] = frame.dropna(subset=["Close"])
-                start = (cached[symbol].index.max().date()).isoformat()
-            else:
-                start = (current_day - timedelta(days=730)).isoformat()
-        except (OSError, ValueError, pd.errors.ParserError):
-            start = (current_day - timedelta(days=730)).isoformat()
-        starts.setdefault(start, []).append(symbol)
+    cached_csv: dict[str, pd.DataFrame] = {}
+    starting_dates: dict[str, str] = {}
 
-    fetch = downloader or _download_history_batch
-    for index, (start, group) in enumerate(starts.items(), start=1):
-        try:
-            updates = fetch(group, start, (current_day + timedelta(days=1)).isoformat())
-        except Exception:
-            updates = {}
-        for symbol in group:
-            old = cached.get(symbol, pd.DataFrame())
-            new = updates.get(symbol, pd.DataFrame())
-            combined = pd.concat([old, new]) if not new.empty else old
-            if combined.empty:
+    cache_lock = _sqlite_price_lock
+    with cache_lock:
+        stored = store.get_many(symbols)
+        refresh_metadata = store.refresh_metadata(symbols)
+    stored_symbols = set(stored)
+    ineligible_until: dict[str, float] = {}
+    attempted_this_call: set[str] = set()
+    with cache_lock:
+        for symbol in symbols:
+            has_stored_history = symbol in stored_symbols
+            path = directory / f"{symbol.replace('^', '_')}.csv"
+            try:
+                frame = pd.read_csv(path, index_col=0, parse_dates=True)
+                if not frame.empty and "Close" in frame.columns:
+                    frame = frame.dropna(subset=["Close"])
+                if isinstance(frame.index, pd.DatetimeIndex) and frame.index.tz is not None:
+                    frame.index = frame.index.tz_localize(None)
+            except (OSError, ValueError, pd.errors.ParserError):
+                frame = pd.DataFrame()
+            stored_frame = stored.get(symbol, pd.DataFrame())
+            if not stored_frame.empty:
+                if frame.empty:
+                    frame = stored_frame
+                else:
+                    # SQLite is appended second, so canonical stored bars win
+                    # duplicate sessions from any legacy CSV mirror.
+                    frame = pd.concat([frame, stored_frame])
+                frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+
+            if frame.empty:
+                if symbol in attempted_this_call:
+                    continue
+                if (
+                    min_retry_seconds
+                    and symbol in ineligible_until
+                    and ineligible_until[symbol] > time.monotonic()
+                ):
+                    continue
+                metadata = refresh_metadata.get(symbol, {})
+                attempted_at = metadata.get("last_attempt_at")
+                if min_retry_seconds and attempted_at:
+                    try:
+                        age = (
+                            datetime.now(timezone.utc)
+                            - datetime.fromisoformat(attempted_at)
+                        ).total_seconds()
+                        if age < min_retry_seconds:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                starts.setdefault((current_day - timedelta(days=730)).isoformat(), []).append(symbol)
                 continue
-            combined = combined[~combined.index.duplicated(keep="last")].sort_index()
-            cutoff = pd.Timestamp(current_day - timedelta(days=730))
-            combined = combined.loc[combined.index >= cutoff]
-            cached[symbol] = combined
-            directory.mkdir(parents=True, exist_ok=True)
-            combined.to_csv(directory / f"{symbol.replace('^', '_')}.csv")
-        if on_progress:
-            on_progress(index, len(starts))
+
+            if not has_stored_history and not frame.empty:
+                # Import legacy CSV histories once into SQLite; SQLite then becomes
+                # the durable source for later reads.
+                cached_csv[symbol] = frame
+            cached[symbol] = frame
+            last_session = _frame_last_session(stored_frame) or _frame_last_session(frame)
+            starting_dates[symbol] = (
+                (last_session - timedelta(days=2)).isoformat()
+                if last_session else (current_day - timedelta(days=730)).isoformat()
+            )
+            if skip_fresh and last_session is not None and last_session >= expected:
+                continue
+            if min_retry_seconds:
+                metadata = refresh_metadata.get(symbol, {})
+                attempted_at = metadata.get("last_attempt_at")
+                if not attempted_at and path.exists():
+                    try:
+                        attempted_at = datetime.fromtimestamp(
+                            path.stat().st_mtime, tz=timezone.utc
+                        ).isoformat()
+                    except OSError:
+                        attempted_at = None
+                try:
+                    recent_age = (
+                        datetime.now(timezone.utc) - datetime.fromisoformat(attempted_at)
+                    ).total_seconds()
+                    recently_attempted = recent_age < min_retry_seconds
+                except (TypeError, ValueError):
+                    file_age = (
+                        time.time() - path.stat().st_mtime
+                        if path.exists() else float("inf")
+                    )
+                    recently_attempted = file_age < min_retry_seconds
+                if recently_attempted:
+                    continue
+            starts.setdefault(
+                (last_session or (current_day - timedelta(days=730))).isoformat(), []
+            ).append(symbol)
+        if cached_csv:
+            store.merge_many(cached_csv)
+
+        fetch = downloader or _download_history_batch
+        end = (current_day + timedelta(days=1)).isoformat()
+    jobs = [
+        (start, chunk)
+        for start, group in starts.items()
+        for chunk in _chunks(group, max(1, batch_size))
+    ]
+    updates: dict[str, pd.DataFrame] = {}
+    completed = 0
+    worker_count = min(max(1, max_workers), len(jobs))
+    if worker_count > 1:
+        with ThreadPoolExecutor(
+            max_workers=max(1, max_workers), thread_name_prefix="price-download"
+        ) as pool:
+            futures = {
+                pool.submit(_fetch_chunk_guarded, fetch, chunk, start, end): (start, chunk)
+                for start, chunk in jobs
+            }
+            results = []
+            for future in as_completed(futures):
+                start, chunk = futures[future]
+                result = future.result()
+                updates.update(result)
+                results.extend((symbol, result.get(symbol)) for symbol in chunk)
+                completed += 1
+                if on_progress:
+                    on_progress(completed, len(jobs))
+    else:
+        results = []
+        for start, chunk in jobs:
+            result = _fetch_chunk_guarded(fetch, chunk, start, end)
+            updates.update(result)
+            results.extend((symbol, result.get(symbol)) for symbol in chunk)
+            completed += 1
+            if on_progress:
+                on_progress(completed, len(jobs))
+
+    with cache_lock:
+        successful = {
+            symbol: frame for symbol, frame in results
+            if isinstance(frame, pd.DataFrame) and not frame.empty
+        }
+        if successful:
+            store.merge_many(successful)
+        for symbol, frame in results:
+            if frame is None or not isinstance(frame, pd.DataFrame) or frame.empty:
+                store.mark_attempt(symbol, error="Yahoo returned no usable bars")
+                attempted_this_call.add(symbol)
+                refresh_metadata[symbol] = {
+                    "last_attempt_at": datetime.now(timezone.utc).isoformat(),
+                    "last_error": "Yahoo returned no usable bars",
+                }
+                if not cached.get(symbol, pd.DataFrame()).empty:
+                    cached[symbol] = cached[symbol].copy()
+                if min_retry_seconds:
+                    ineligible_until[symbol] = time.monotonic() + min_retry_seconds
+                    refresh_metadata[symbol] = {
+                        "last_attempt_at": (
+                            datetime.now(timezone.utc)
+                            + timedelta(seconds=min_retry_seconds + 1)
+                        ).isoformat(),
+                        "last_error": "Yahoo returned no usable bars",
+                    }
+            else:
+                attempted_this_call.add(symbol)
+
+    cutoff = pd.Timestamp(current_day - timedelta(days=730))
+    for symbol, new in updates.items():
+        if new is None or not isinstance(new, pd.DataFrame) or new.empty:
+            continue
+        old = cached.get(symbol, pd.DataFrame())
+        combined = pd.concat([old, new]) if not old.empty else new
+        combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+        combined = combined.loc[combined.index >= cutoff]
+        if combined.empty:
+            continue
+        cached[symbol] = combined
+        cached_csv[symbol] = combined
+        if cache_dir is not None:
+            _write_cache_atomic(directory / f"{symbol.replace('^', '_')}.csv", combined)
+    if cache_dir is not None:
+        for symbol, frame in cached_csv.items():
+            _write_cache_atomic(directory / f"{symbol.replace('^', '_')}.csv", frame)
+    # SQLite is canonical; return the complete persisted history, with updates
+    # visible to this caller. Re-read after merge so the merge's duplicate policy
+    # and any concurrent successful refreshes are reflected consistently.
+    with cache_lock:
+        persisted = store.get_many(symbols)
+    for symbol, frame in persisted.items():
+        cached[symbol] = frame
     return cached
 
 
@@ -284,10 +628,14 @@ def _download_history_batch(tickers: list[str], start: str, end: str) -> dict[st
     """Fetch one date range for a group of symbols."""
     import yfinance as yf
 
-    downloaded = yf.download(
-        tickers, start=start, end=end, auto_adjust=True, progress=False,
-        group_by="ticker", threads=True,
-    )
+    try:
+        _wait_for_yahoo_slot()
+        downloaded = yf.download(
+            tickers, start=start, end=end, auto_adjust=True, progress=False,
+            group_by="ticker", threads=True,
+        )
+    except Exception:
+        return {}
     frames: dict[str, pd.DataFrame] = {}
     if downloaded is None or downloaded.empty:
         return frames

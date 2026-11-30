@@ -79,6 +79,17 @@ The same dashboard continues into the older trading screens: market pulse, a new
 | Costs | `recommender/costs.py` | A round trip and the smallest ticket under a cost limit |
 | Funds | `recommender/funds.py` | Direct-plan minimums, expense ratio, exit load, and a NAV read from the public feed when you ask for live marks |
 | Chart | `recommender/indicators.py` | RSI, MACD, Bollinger bands, average true range |
+| Price refresh | `recommender/refresh.py`, `recommender/price_store.py` | Background, SQLite-backed NSE daily bars; incremental updates avoid re-downloading full histories |
+
+The background refresher checks prices about every five minutes during NSE hours
+and less often outside the session. It uses bounded parallel Yahoo Finance
+batches and a global request gap; Yahoo's public feed does not guarantee an
+unlimited per-second rate. Full-market pre-warming is opt-in with
+`SMARTTRADER_REFRESH_FULL_MARKET=1`; the default keeps the recommendation
+universe warm. Set `SMARTTRADER_PRICE_DB` to choose the SQLite file,
+`SMARTTRADER_DOWNLOAD_WORKERS` / `SMARTTRADER_DOWNLOAD_BATCH_SIZE` to tune
+bounded concurrency, `SMARTTRADER_YAHOO_REQUEST_GAP_SECONDS` to tune the request
+spacing, or `SMARTTRADER_DISABLE_BACKGROUND_REFRESH=1` to turn it off.
 | Clock | `recommender/market_clock.py` | Open, closed, or holiday, in India time |
 | Holdings | `recommender/ledger.py` | `output/holdings.json` on this machine |
 | Watchlist | `recommender/watch.py` | `output/watchlist.json` on this machine |

@@ -44,6 +44,7 @@ def browser_app(tmp_path_factory):
     env.update(
         SMARTTRADER_HOLDINGS_PATH=str(temp / "holdings.json"),
         SMARTTRADER_WATCHLIST_PATH=str(temp / "watchlist.json"),
+        SMARTTRADER_DISABLE_BACKGROUND_REFRESH="1",
         STREAMLIT_BROWSER_GATHER_USAGE_STATS="false",
         STREAMLIT_SERVER_HEADLESS="true",
     )
@@ -191,9 +192,15 @@ def test_recommendation_to_holdings_browser_flow(browser_app):
         page.get_by_label("Correct units").fill("3")
         start = time.perf_counter()
         page.get_by_role("button", name="Save holding changes").click()
-        page.get_by_label("Correct units").wait_for(timeout=15_000)
+        # The form reruns after the submit; poll the ledger instead of racing it.
+        deadline = time.monotonic() + 15
+        edited: list[dict] = []
+        while time.monotonic() < deadline:
+            edited = json.loads((temp / "holdings.json").read_text(encoding="utf-8"))
+            if len(edited) == 1 and edited[0]["units"] == 3:
+                break
+            time.sleep(0.1)
         timings["edit_holding_ms"] = (time.perf_counter() - start) * 1000
-        edited = json.loads((temp / "holdings.json").read_text(encoding="utf-8"))
         assert len(edited) == 1 and edited[0]["units"] == 3
 
         assert not errors, f"Browser console/page errors: {errors}"

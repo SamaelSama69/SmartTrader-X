@@ -41,7 +41,13 @@ memory/
 models/
 graphify-out/
 .agents/
+.opencode/
 .claude/
+.claude/
+.codex/
+.aider*
+.windsurf/
+.continue/
 .cursor/
 .claude-plugin/
 .test_tmp/

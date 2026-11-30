@@ -13,14 +13,6 @@ from config import *
 from utils.risk_manager import RiskManager as _RM
 from utils.options_pricer import simulate_options_write
 from indian_config import get_lot_size, TAX_CONFIG, POPULAR_INDIAN_STOCKS
-
-try:
-    import vectorbt as vbt
-    HAS_VBT = True
-except ImportError:
-    vbt = None
-    HAS_VBT = False
-
 try:
     _yf_cache = Path(__file__).resolve().parents[1] / "data" / "yfinance_cache"
     _yf_cache.mkdir(parents=True, exist_ok=True)
