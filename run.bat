@@ -1,15 +1,16 @@
 @echo off
+cd /d "%~dp0"
 echo Starting SmartTrader Pro Components...
 echo.
 
 echo Launching Sentiment Server...
-start "Sentiment Server" scripts\run_sentiment_server.bat
+start "Sentiment Server" "%~dp0scripts\run_sentiment_server.bat"
 
 echo Launching Autonomous Bot...
-start "AutoBot" scripts\run_autobot.bat
+start "AutoBot" "%~dp0scripts\run_autobot.bat"
 
 echo Launching GUI Dashboard...
-start "Dashboard" scripts\run_gui.bat
+start "Dashboard" "%~dp0scripts\run_gui.bat"
 
 echo.
 echo All components have been launched in separate windows!

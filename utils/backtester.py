@@ -550,11 +550,14 @@ class Backtester:
                 return capital - shares * mark_price
             return capital
 
-        # Find the starting index corresponding to target_start
-        start_idx = 60
+        # Find the starting index corresponding to target_start. Respect the
+        # algorithm's stated warmup so early bars are not scored with too little
+        # history (which produced hundreds of meaningless HOLDs).
+        warmup_bars = max(60, int(getattr(algorithm, 'min_history_bars', 200) or 200))
+        start_idx = warmup_bars
         for i, dt_idx in enumerate(full_hist.index):
             if dt_idx >= target_start:
-                start_idx = max(60, i)
+                start_idx = max(warmup_bars, i)
                 break
         
         warmup = start_idx
@@ -576,7 +579,10 @@ class Backtester:
         }
 
         for i in range(warmup, len(full_hist)):
-            window    = full_hist.iloc[:i+1]      # Include current day for expiry checks
+            # Signals see data only through the previous bar; the fill uses today's
+            # close. Using iloc[:i+1] would score today's close and then buy it at
+            # the same close, which is same-bar lookahead.
+            window    = full_hist.iloc[:i]
             row       = full_hist.iloc[i]
             price     = float(row['Close'])
             date_str  = str(full_hist.index[i])[:10]
@@ -918,12 +924,32 @@ class Backtester:
 
         total_return = (capital - self.initial_capital) / self.initial_capital * 100
         metrics = self._compute_metrics(capital_curve, trades, start_date=start_date, end_date=end_date)
+
+        # Benchmark-relative context: a positive return is not necessarily skill.
+        benchmark_return_pct = None
+        try:
+            bench = yf.download(self.benchmark, start=start_date, end=end_date,
+                                progress=False, auto_adjust=True)
+            bench = self._flatten_df(bench)
+            if not bench.empty and len(bench) >= 2:
+                benchmark_return_pct = round(
+                    (float(bench['Close'].iloc[-1]) / float(bench['Close'].iloc[0]) - 1) * 100, 2
+                )
+        except Exception as exc:
+            logger.debug(f"Benchmark return unavailable: {exc}")
+
         return {
             'strategy': algo_name,
             'ticker': ticker,
             'initial_capital': self.initial_capital,
             'final_value': round(capital, 2),
             'return_pct': round(total_return, 2),
+            'benchmark': self.benchmark,
+            'benchmark_return_pct': benchmark_return_pct,
+            'excess_return_pct': (
+                round(total_return - benchmark_return_pct, 2)
+                if benchmark_return_pct is not None else None
+            ),
             'start_date': start_date,
             'end_date': end_date,
             **metrics,

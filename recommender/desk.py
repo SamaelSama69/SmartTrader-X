@@ -6,6 +6,8 @@ round trip is a screen, not a promised profit.
 
 from __future__ import annotations
 
+from datetime import date
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -17,14 +19,35 @@ from recommender.costs import BROKERS, SCHEDULE_AS_OF, compare, minimum_ticket, 
 from recommender.data import DEFAULT_UNIVERSE, as_ohlcv, demo_frames, fetch_closes, fetch_history
 from recommender.funds import SCHEMES, fee_hurdle, fetch_nav, fund_exit
 from recommender.indicators import atr, bollinger, review
-from recommender.ledger import Holding, load_book, sample_book, save_book
+from recommender.ledger import Holding, add_or_merge_holding, load_book, replace_holding, sample_book, save_book
 from recommender.market_clock import session
 from recommender.nav import current_ticket, goto
 from recommender.performance import summarize
 from recommender.watch import Watch, load_watch, save_watch
 
-BOOK_PATH = Path("output") / "holdings.json"
-WATCH_PATH = Path("output") / "watchlist.json"
+BOOK_PATH = Path(os.environ.get("SMARTTRADER_HOLDINGS_PATH", "output/holdings.json"))
+WATCH_PATH = Path(os.environ.get("SMARTTRADER_WATCHLIST_PATH", "output/watchlist.json"))
+_BOOK_PATH_OVERRIDE: Path | None = None
+_WATCH_PATH_OVERRIDE: Path | None = None
+
+
+def set_data_paths_for_testing(book_path: Path | None, watch_path: Path | None) -> None:
+    """Override local ledgers for isolated UI tests."""
+    global _BOOK_PATH_OVERRIDE, _WATCH_PATH_OVERRIDE
+    _BOOK_PATH_OVERRIDE = book_path
+    _WATCH_PATH_OVERRIDE = watch_path
+
+
+def _book_path() -> Path:
+    return _BOOK_PATH_OVERRIDE or BOOK_PATH
+
+
+def _watch_path() -> Path:
+    return _WATCH_PATH_OVERRIDE or WATCH_PATH
+
+
+def _watch_only_mode() -> bool:
+    return os.environ.get("SMARTTRADER_WATCH_ONLY", "").lower() in {"1", "true", "yes"}
 DISCLAIMER = (
     "Research screen only. Costs are a working schedule, not a broker contract. "
     "No ticket size and no indicator makes a profit certain. This page does not place an order."
@@ -42,7 +65,7 @@ def render_home() -> None:
     else:
         st.info(f"NSE cash session is closed. {clock['as_of']}. {clock['reason']}.")
 
-    holdings = load_book(BOOK_PATH)
+    holdings = load_book(_book_path())
 
     with st.expander("New here? Follow the four-step flow", expanded=not holdings):
         st.markdown(
@@ -128,7 +151,7 @@ def render_home() -> None:
     st.subheader("Watchlist")
     st.caption("A price above or below is checked when this page opens. It is not an order and it is not emailed.")
     if "watch" not in st.session_state:
-        st.session_state.watch = load_watch(WATCH_PATH)
+        st.session_state.watch = load_watch(_watch_path())
     with st.form("add_watch"):
         symbol, above, below = st.columns(3)
         with symbol:
@@ -179,7 +202,7 @@ def render_live_desk() -> None:
     sample_names = sorted({key.replace(".NS", "") for key in demo_frames()})
     symbol, platform, product, ticket, live = st.columns([1.4, 1, 1, 1, 0.8])
     with live:
-        use_live = st.checkbox("Live NSE prices", value=False)
+        use_live = st.checkbox("Live NSE prices", value=True, key="live_desk_prices")
     names = list(DEFAULT_UNIVERSE) if use_live else sample_names
     with symbol:
         ticker = st.selectbox("Symbol", names, index=0)
@@ -191,7 +214,7 @@ def render_live_desk() -> None:
         amount = st.number_input("Ticket (INR)", min_value=500.0, value=25_000.0, step=1_000.0)
 
     if not st.button("Open chart", type="primary"):
-        st.info("Pick a symbol and a platform, then open the chart. Leave live prices off for the sample market.")
+        st.info("Pick a symbol and a platform, then open the chart. Live NSE prices are on by default; turn them off only for a sample demonstration.")
         return
 
     trip = quote(desk, float(amount), product=kind)
@@ -243,7 +266,7 @@ def render_costs() -> None:
     st.caption(SCHEDULE_AS_OF)
 
     ticket = current_ticket()
-    if ticket:
+    if ticket and not _watch_only_mode():
         st.info(
             f"Ticket from your book: **{ticket.ticker}** · {ticket.shares} share(s) · "
             f"about INR {ticket.amount:,.0f}. The buy value below is prefilled; change it to your actual fill."
@@ -257,6 +280,10 @@ def render_costs() -> None:
                 "This ticket came from the sample market, not live NSE prices. "
                 "Rebuild the book with **Live NSE prices** ticked before you place an order."
             )
+        st.caption(
+            f"Research levels from the recommendation: stop INR {ticket.stop:,.2f} · "
+            f"target INR {ticket.target:,.2f}. These are not broker orders."
+        )
         if st.session_state.get("cost_prefill") != ticket.ticker:
             st.session_state.cost_amount = max(500.0, float(ticket.amount))
             st.session_state.cost_prefill = ticket.ticker
@@ -353,7 +380,7 @@ def render_holdings() -> None:
         "It does not place an order."
     )
     if "holdings" not in st.session_state:
-        st.session_state.holdings = load_book(BOOK_PATH)
+        st.session_state.holdings = load_book(_book_path())
 
     ticket = current_ticket()
     if ticket:
@@ -394,6 +421,21 @@ def render_holdings() -> None:
             count = st.number_input("Units", min_value=0.001, value=default_units, step=1.0)
         with average:
             paid = st.number_input("Average price", min_value=0.01, value=default_price, step=0.05)
+        fill_col, stop_col, target_col = st.columns(3)
+        with fill_col:
+            fill_date = st.date_input("Fill date", value=date.today())
+        with stop_col:
+            planned_stop = st.number_input(
+                "Planned stop (INR)", min_value=0.0,
+                value=float(ticket.stop) if ticket and asset == "equity" else 0.0,
+                step=0.05,
+            )
+        with target_col:
+            planned_target = st.number_input(
+                "Planned target (INR)", min_value=0.0,
+                value=float(ticket.target) if ticket and asset == "equity" else 0.0,
+                step=0.05,
+            )
         add, sample, clear = st.columns(3)
         with add:
             submitted = st.form_submit_button("Add holding", type="primary")
@@ -405,7 +447,13 @@ def render_holdings() -> None:
     holdings: list[Holding] = list(st.session_state.holdings)
     if submitted:
         try:
-            holdings.append(Holding(person, desk, asset, token if asset == "equity" else picked, name, float(count), float(paid)))
+            added_holding = Holding(
+                    person, desk, asset, token if asset == "equity" else picked, name,
+                    float(count), float(paid), fill_date.isoformat(),
+                    float(planned_stop) or None if asset == "equity" else None,
+                    float(planned_target) or None if asset == "equity" else None,
+                )
+            holdings = add_or_merge_holding(holdings, added_holding)
             _store(holdings)
             st.session_state.ticket_ticker = None
         except ValueError as exc:
@@ -434,6 +482,7 @@ def render_holdings() -> None:
                 "Holder": item.holder,
                 "Platform": _platform_name(item.platform),
                 "Name": item.name,
+                "Fill date": item.fill_date,
                 "Units": item.units,
                 "Invested": item.invested(),
                 "Mark": round(mark, 2),
@@ -442,6 +491,8 @@ def render_holdings() -> None:
                 "Exit cost": exit_cost,
                 "After exit": round(value - exit_cost, 2),
                 "Net P&L": round(value - exit_cost - item.invested(), 2),
+                "Planned stop": item.planned_stop,
+                "Planned target": item.planned_target,
             }
         )
     frame = pd.DataFrame(rows)
@@ -453,6 +504,41 @@ def render_holdings() -> None:
     chart = go.Figure(go.Bar(x=list(by_holder), y=list(by_holder.values()), marker_color="#00D1FF"))
     chart.update_layout(template="plotly_dark", height=320, margin=dict(l=10, r=10, t=30, b=10), title="Marked value by holder")
     st.plotly_chart(chart, width="stretch")
+
+    with st.expander("Edit a saved holding"):
+        edit_index = st.selectbox(
+            "Choose holding to edit",
+            list(range(len(holdings))),
+            format_func=lambda index: f"{holdings[index].holder} · {holdings[index].name} · {holdings[index].platform}",
+            key="edit_holding_index",
+        )
+        selected = holdings[edit_index]
+        with st.form("edit_holding_form"):
+            edit_units = st.number_input("Correct units", min_value=0.001, value=float(selected.units), key="edit_units")
+            edit_price = st.number_input("Correct average price", min_value=0.01, value=float(selected.average_price), key="edit_price")
+            edit_date = st.date_input(
+                "Correct fill date",
+                value=date.fromisoformat(selected.fill_date) if selected.fill_date else date.today(),
+                key="edit_fill_date",
+            )
+            edit_stop = st.number_input(
+                "Update planned stop (INR)", min_value=0.0,
+                value=float(selected.planned_stop or 0), key="edit_planned_stop",
+            )
+            edit_target = st.number_input(
+                "Update planned target (INR)", min_value=0.0,
+                value=float(selected.planned_target or 0), key="edit_planned_target",
+            )
+            save_edit = st.form_submit_button("Save holding changes")
+        if save_edit:
+            revised = Holding(
+                selected.holder, selected.platform, selected.kind, selected.symbol, selected.name,
+                float(edit_units), float(edit_price), edit_date.isoformat(),
+                float(edit_stop) or None, float(edit_target) or None,
+            )
+            holdings = replace_holding(holdings, edit_index, revised)
+            _store(holdings)
+            st.rerun()
 
     labels = [f"{row.holder} · {row.name}" for row in holdings]
     drop = st.selectbox("Remove", labels)
@@ -598,12 +684,12 @@ def _watch_prices(symbols: list[str]) -> dict[str, float]:
 
 def _store_watch(rows: list[Watch]) -> None:
     st.session_state.watch = rows
-    save_watch(WATCH_PATH, rows)
+    save_watch(_watch_path(), rows)
 
 
 def _store(holdings: list[Holding]) -> None:
     st.session_state.holdings = holdings
-    save_book(BOOK_PATH, holdings)
+    save_book(_book_path(), holdings)
 
 
 def _platform_name(key: str) -> str:

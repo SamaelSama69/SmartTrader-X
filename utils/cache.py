@@ -21,21 +21,41 @@ class TTLCache:
         """Generate a unique cache key based on function and arguments"""
         key_parts = [func_name]
         for arg in args:
-            if isinstance(arg, (str, int, float, bool, type(None))):
-                key_parts.append(str(arg))
-            elif isinstance(arg, (list, tuple)):
-                key_parts.append(str(tuple(arg)))
-            elif isinstance(arg, dict):
-                key_parts.append(json.dumps(arg, sort_keys=True))
-            else:
-                key_parts.append(str(arg))
+            key_parts.append(self._value_key(arg))
         for k in sorted(kwargs.keys()):
-            v = kwargs[k]
-            if isinstance(v, (str, int, float, bool, type(None))):
-                key_parts.append(f"{k}:{v}")
-            else:
-                key_parts.append(f"{k}:{str(v)}")
+            key_parts.append(f"{k}:{self._value_key(kwargs[k])}")
         return hashlib.md5("|".join(key_parts).encode()).hexdigest()
+
+    @staticmethod
+    def _value_key(value: Any) -> str:
+        """Stable key for a cache argument.
+
+        pandas reprs are truncated (first/last rows only), so using str(df) made
+        different price panels with the same shape collide and return another
+        ticker's indicator values. Hash the actual values instead.
+        """
+        try:
+            import pandas as pd
+
+            if isinstance(value, pd.DataFrame):
+                payload = pd.util.hash_pandas_object(value, index=True).values.tobytes()
+                columns = "|".join(map(str, value.columns))
+                return f"df:{value.shape}:{columns}:{hashlib.md5(payload).hexdigest()}"
+            if isinstance(value, pd.Series):
+                payload = pd.util.hash_pandas_object(value, index=True).values.tobytes()
+                return f"series:{value.name}:{hashlib.md5(payload).hexdigest()}"
+            if isinstance(value, pd.Index):
+                payload = pd.util.hash_pandas_object(value, index=True).values.tobytes()
+                return f"index:{hashlib.md5(payload).hexdigest()}"
+        except Exception:
+            pass
+        if isinstance(value, (str, int, float, bool, type(None))):
+            return str(value)
+        if isinstance(value, (list, tuple)):
+            return str(tuple(value))
+        if isinstance(value, dict):
+            return json.dumps(value, sort_keys=True, default=str)
+        return str(value)
 
     def get(self, key: str) -> Optional[Any]:
         if key not in self._cache:

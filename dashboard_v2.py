@@ -42,7 +42,9 @@ from utils.sentiment_db import SentimentDB
 from utils.testing_engine import TestingEngine
 from utils.strategy_gatekeeper import StrategyGatekeeper
 from recommender.desk import render_costs, render_holdings, render_home, render_live_desk
-from recommender.nav import goto
+from recommender.nav import goto, walkthrough_ticker_options
+from recommender.data import load_nse_equity_universe
+from utils.background_jobs import request as request_background_job
 from recommender.view import render_recommendations
 
 # --- CONFIGURATION ---
@@ -123,13 +125,17 @@ def fetch_stock_data(ticker, period="1y"):
         logger.error(f"Error fetching data for {ticker}: {e}")
         return pd.DataFrame()
 
-@st.cache_data(ttl=900)
 def fetch_sector_sentiment():
     try:
         agg = get_news_aggregator()
         sectors = SectorRotationStrategy().SECTOR_TICKERS
         return agg.get_sector_sentiment_map(sectors)
     except: return {}
+
+
+def fetch_analysis_universe():
+    return list(load_nse_equity_universe().symbols)
+
 
 def repair_missing_targets(trade):
     """Calculate and save SL/TP for trades that are missing them."""
@@ -347,10 +353,14 @@ def render_market_pulse(bot_data):
     st.divider(); col1, col2 = st.columns([2, 1])
     with col1:
         st.subheader("📈 Nifty 50 Trend")
-        df = fetch_stock_data("^NSEI")
-        if not df.empty:
+        df, refreshing, _ = request_background_job(
+            "market:nifty-history", fetch_stock_data, "^NSEI", ttl=300
+        )
+        if df is not None and not df.empty:
             fig = px.line(df, y='Close', template="plotly_dark", color_discrete_sequence=["#00FFA3"])
             fig.update_layout(height=350, margin=dict(l=0,r=0,t=0,b=0)); st.plotly_chart(fig, width="stretch")
+        elif refreshing:
+            st.caption("Nifty history is being refreshed in the background.")
         st.subheader("🔥 Top Opportunities")
         results = bot_data.get('results', [])
         if results:
@@ -381,19 +391,47 @@ def render_market_pulse(bot_data):
 
 def render_news_hub(bot_data):
     st.subheader("📰 Market Intelligence Hub")
-    sector_sent = fetch_sector_sentiment()
-    if sector_sent:
-        scores = list(sector_sent.values()); sectors = list(sector_sent.keys())
-        fig = go.Figure(data=go.Heatmap(z=[scores], x=sectors, y=['Sentiment'], colorscale='RdYlGn', zmin=-1, zmax=1, text=[[f"{s:+.2f}" for s in scores]], texttemplate="%{text}"))
-        fig.update_layout(height=180, margin=dict(l=0,r=0,t=30,b=0), paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', yaxis=dict(showticklabels=False), xaxis=dict(side="top"))
-        st.plotly_chart(fig, width="stretch")
+    render_sector_sentiment_background()
     for item in bot_data.get('all_news', []):
         label = "POSITIVE" if item['sentiment'] > 0.05 else "NEGATIVE" if item['sentiment'] < -0.05 else "NEUTRAL"
         color = "#00FFA3" if label == "POSITIVE" else "#FF4B4B" if label == "NEGATIVE" else "#888"
         st.markdown(f'<div style="background-color:#1A1C24;padding:15px;border-radius:8px;margin-bottom:15px;border-left:5px solid {color};"><div style="display:flex;justify-content:space-between;"><span style="font-size:0.7rem;color:{color};font-weight:bold;">{label}</span><span style="font-size:0.7rem;color:#555;">{item["source"].upper()} • {item["published"][:16]}</span></div><a href="{item["link"]}" style="color:#E0E0E0;text-decoration:none;font-size:1.1rem;font-weight:600;">{item["title"]}</a><div style="font-size:0.85rem;color:#888;margin-top:5px;">{item["description"]}</div></div>', unsafe_allow_html=True)
 
+
+@st.fragment(run_every="5s")
+def render_sector_sentiment_background():
+    sector_sent, refreshing, _ = request_background_job(
+        "news:sector-sentiment", fetch_sector_sentiment, ttl=900
+    )
+    if sector_sent:
+        scores = list(sector_sent.values())
+        sectors = list(sector_sent.keys())
+        fig = go.Figure(data=go.Heatmap(
+            z=[scores], x=sectors, y=["Sentiment"], colorscale="RdYlGn",
+            zmin=-1, zmax=1, text=[[f"{score:+.2f}" for score in scores]],
+            texttemplate="%{text}",
+        ))
+        fig.update_layout(
+            height=180, margin=dict(l=0, r=0, t=30, b=0),
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            yaxis=dict(showticklabels=False), xaxis=dict(side="top"),
+        )
+        st.plotly_chart(fig, width="stretch")
+    elif refreshing:
+        st.caption("Sector news analysis is running in the background; headlines are shown below.")
+
 def render_deep_analysis():
-    col1, col2 = st.columns([1.2, 3]); universe = get_nifty_universe(); discovery_idx = int(time.time() / 30) % len(universe)
+    col1, col2 = st.columns([1.2, 3])
+    universe, refreshing, universe_error = request_background_job(
+        "market:nse-universe", fetch_analysis_universe, ttl=24 * 3600
+    )
+    if universe is None:
+        if universe_error:
+            logger.warning("Could not load NSE equity master for ticker analysis: %s", universe_error)
+        universe = get_nifty_universe()
+    if not universe:
+        universe = ["RELIANCE.NS"]
+    discovery_idx = int(time.time() / 30) % len(universe)
     with col1:
         st.subheader("Ticker Analysis")
         ticker = st.selectbox("Search or Select Ticker", options=universe, index=universe.index(st.session_state.analysis_ticker) if st.session_state.analysis_ticker in universe else discovery_idx)
@@ -408,12 +446,22 @@ def render_deep_analysis():
         with st.spinner(f"Analyzing {ticker}..."):
             df = fetch_stock_data(ticker)
             if not df.empty:
-                news_sent = get_news_aggregator().get_aggregate_sentiment(ticker)
+                news_sent, news_refreshing, _ = request_background_job(
+                    f"news:ticker:{ticker}",
+                    get_news_aggregator().get_aggregate_sentiment,
+                    ticker,
+                    ttl=900,
+                )
                 nifty_df = fetch_stock_data("^NSEI")
                 result = st.session_state.momentum_strategy.analyze_ticker(
-                    ticker, df, nifty_df, news_sent['aggregate_sentiment']
+                    ticker,
+                    df,
+                    nifty_df,
+                    news_sent.get("aggregate_sentiment", 0.0) if news_sent else 0.0,
                 )
                 st.session_state.analysis_result = (result, df)
+                if news_refreshing:
+                    st.caption("Ticker news sentiment is being refreshed in the background.")
     if st.session_state.analysis_result:
         result, df = st.session_state.analysis_result
         if result['ticker'] == ticker:
@@ -808,13 +856,14 @@ def render_testing_lab():
 
     with ctrl1:
         STRATEGY_OPTIONS = {
-            "indian_momentum":    "Indian Momentum (Normalized)",
+            "indian_momentum":    "NSE Daily Momentum (VCP)",
             "bulls_ai_momentum":  "Bulls AI Momentum",
             "buffett_value":      "Buffett Value",
             "momentum_breakout":  "Momentum Breakout",
             "sector_rotation":    "Sector Rotation",
             "mean_reversion":     "Mean Reversion (BB)",
             "nifty_options_writer": "Nifty Options Writer",
+            "nifty_momentum_old": "VWAP + Supertrend (legacy, daily bars)",
         }
         selected_strategy = st.selectbox(
             "Strategy", options=list(STRATEGY_OPTIONS.keys()),
@@ -835,6 +884,8 @@ def render_testing_lab():
         if not ticker_options:
             ticker_options = ["RELIANCE.NS"]
 
+        book = st.session_state.get("rec_book")
+        ticker_options = walkthrough_ticker_options(ticker_options, book)
         preferred = st.session_state.get("lab_ticker")
         if preferred and preferred not in ticker_options:
             preferred = f"{preferred}.NS" if f"{preferred}.NS" in ticker_options else None
@@ -1043,11 +1094,10 @@ def _verdict_badge(verdict: dict):
 
 def _render_walkthrough_tab(engine, strategy: str, ticker: str, days: int, period_label: str):
     """Plain-language test-first step for a new investor."""
-    st.markdown("**Step 2 · Walkthrough.** Test the idea against its own history before you spend money.")
+    st.markdown("**Step 2 · Walkthrough.** Review a separate strategy backtest before deciding what to do.")
     st.caption(
-        "This downloads the last "
-        f"{period_label} for {ticker} and runs the {strategy.replace('_', ' ')} strategy on it. "
-        "A historical pass is evidence, not a promise."
+        f"This runs {strategy.replace('_', ' ')} on {ticker} over the last {period_label}. "
+        "It does not test the recommendation ranking, share sizing, or its stop/target levels."
     )
 
     book = st.session_state.get("rec_book")
@@ -1055,7 +1105,7 @@ def _render_walkthrough_tab(engine, strategy: str, ticker: str, days: int, perio
     if buys:
         names = ", ".join(item.ticker for item in buys)
         if any(item.ticker == ticker for item in buys):
-            st.success(f"{ticker} is from your Recommendations book. Test it before you buy.")
+            st.info(f"{ticker} is from your Recommendations book. This backtest is separate from the recommendation model.")
         else:
             st.info(f"This ticker is not in the current book. The book names are: {names}.")
         st.caption("Switch to another name from the book:")
@@ -1100,8 +1150,8 @@ def _render_walkthrough_tab(engine, strategy: str, ticker: str, days: int, perio
             "  \n".join(f"{'✅' if ok else '❌'} {label}" for label, ok in checks.items())
         )
     st.caption(
-        "A pass needs at least three of four checks. It means the strategy survived this history; "
-        "it does not mean the next trade will work."
+        "A pass needs at least three of four checks for this strategy and history only. "
+        "It does not validate this stock pick or mean the next trade will work."
     )
     if not verdict.get("pass"):
         st.warning("Treat this as watch-only, not a buy. Try another name, or compare strategies before risking money.")
@@ -1147,6 +1197,17 @@ def _render_single_result(r: dict, show_verdict: bool = True):
     m3.metric("Max Drawdown",f"{r.get('max_drawdown_pct', 0):.1f}%")
     m4.metric("Win Rate",    f"{r.get('win_rate', 0)*100:.1f}%")
     m5.metric("Trades",      r.get("total_trades", 0))
+
+    bench = r.get("benchmark_return_pct")
+    if bench is not None:
+        excess = r.get("excess_return_pct")
+        if excess is None:
+            st.caption(f"Benchmark ({r.get('benchmark', '^NSEI')}): {bench:.1f}%")
+        else:
+            st.caption(
+                f"Benchmark ({r.get('benchmark', '^NSEI')}): {bench:.1f}% · "
+                f"Excess return: {excess:+.1f} pp"
+            )
 
     # Equity curve
     curve = r.get("capital_curve") or r.get("equity_curve")
@@ -1307,24 +1368,56 @@ def _render_comparison_result(r: dict):
     if not lb:
         st.warning("No results to compare."); return
 
-    best = r.get("best_strategy", "—")
-    st.success(f"🏆 Best strategy for {r.get('ticker', '')}: **{best}**")
+    best = r.get("best_strategy")
+    best_row = next((row for row in lb if row.get("strategy") == best), None)
+    if best_row is None or best_row.get("total_trades", 0) <= 0:
+        st.warning(
+            f"No strategy generated a completed trade for {r.get('ticker', '')}; "
+            "there is no result to rank. Check price data or choose another period/ticker."
+        )
+    elif best_row["return_pct"] <= 0 or not best_row["verdict"]:
+        st.warning(
+            f"Highest Sharpe among strategies that traded: **{best}**, but it returned "
+            f"{best_row['return_pct']:.2f}% and failed validation. This is not a buy signal."
+        )
+    else:
+        st.info(
+            f"Top Sharpe among strategies that traded: **{best}**. "
+            "This is a historical comparison, not a recommendation."
+        )
 
-    df = pd.DataFrame(lb)
-    df["verdict"] = df["verdict"].map({True: "✅", False: "❌"})
-    df["win_rate"] = (df["win_rate"] * 100).round(1).astype(str) + "%"
-    st.dataframe(df, width='stretch')
+    display_rows = []
+    for row in lb:
+        traded = row.get("total_trades", 0) > 0
+        display_rows.append({
+            "Strategy": row["strategy"],
+            "Result": "Traded" if traded else "No trades",
+            "Return (%)": row.get("return_pct") if traded else "—",
+            "Sharpe": row.get("sharpe_ratio") if traded else "—",
+            "Max drawdown (%)": row.get("max_drawdown_pct") if traded else "—",
+            "Win rate": f"{row['win_rate']:.1%}" if traded else "—",
+            "Closed trades": row.get("total_trades", 0),
+            "Validation": "PASS" if row.get("verdict") else "FAIL",
+        })
+    st.dataframe(pd.DataFrame(display_rows), width='stretch', hide_index=True)
 
-    fig = go.Figure()
-    colors = ["#00D4AA" if v == "✅" else "#FF4B4B" for v in df["verdict"]]
-    fig.add_bar(x=df["strategy"], y=df["return_pct"], marker_color=colors, name="Return %")
-    fig.update_layout(
-        title="Strategy Return Comparison", height=320,
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="white"), yaxis=dict(ticksuffix="%", color="white"),
-        xaxis=dict(color="white"),
-    )
-    st.plotly_chart(fig, width='stretch')
+    traded_rows = [row for row in lb if row.get("total_trades", 0) > 0]
+    if traded_rows:
+        fig = go.Figure()
+        colors = ["#00D4AA" if row["verdict"] else "#FF4B4B" for row in traded_rows]
+        fig.add_bar(
+            x=[row["strategy"] for row in traded_rows],
+            y=[row["return_pct"] for row in traded_rows],
+            marker_color=colors,
+            name="Return %",
+        )
+        fig.update_layout(
+            title="Strategy Return Comparison (strategies with trades only)", height=320,
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(color="white"), yaxis=dict(ticksuffix="%", color="white"),
+            xaxis=dict(color="white"),
+        )
+        st.plotly_chart(fig, width='stretch')
 
 def render_log_viewer():
     st.subheader("📋 System Log Viewer")
@@ -1335,6 +1428,12 @@ def render_log_viewer():
             st.code(log_text, language="log")
 
 def main():
+    # Warm the news aggregate before the user opens News Hub. This only queues
+    # background work; rendering and navigation never wait for the network.
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        request_background_job("news:sector-sentiment", fetch_sector_sentiment, ttl=900)
+        request_background_job("market:nifty-history", fetch_stock_data, "^NSEI", ttl=300)
+        request_background_job("market:nse-universe", fetch_analysis_universe, ttl=24 * 3600)
     bot_data = load_shared_bot_data(); menu = render_sidebar(bot_data); render_top_bar(bot_data)
     if menu == "Home": render_home()
     elif menu == "Recommendations": render_recommendations()

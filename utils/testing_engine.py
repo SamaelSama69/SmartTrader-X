@@ -213,9 +213,11 @@ class TestingEngine:
     def list_results(self) -> List[Dict]:
         """Return all stored results as a flat list, newest first."""
         self._refresh_cache()
-        items = list(self.results_cache.values())
-        items.sort(key=lambda x: x.get("_cached_at", ""), reverse=True)
-        return items
+        # The clock can return the same timestamp for two quick saves. Fall back
+        # to insertion order so the later result still sorts first.
+        items = list(enumerate(self.results_cache.values()))
+        items.sort(key=lambda pair: (pair[1].get("_cached_at", ""), pair[0]), reverse=True)
+        return [item for _, item in items]
 
     # ------------------------------------------------------------------ #
     #  DATA HELPERS                                                         #
@@ -257,7 +259,7 @@ class TestingEngine:
         Wraps the result with a validation verdict.
         """
         cached = self.get_cached("single", strategy, ticker)
-        if cached and not force:
+        if cached and cached.get("_days") == days and not force:
             return cached
 
         algo = self.selector.algorithms.get(strategy)
@@ -284,6 +286,7 @@ class TestingEngine:
         result["trades"] = _enrich_trades(result.get("trades", []))
 
         result["verdict"] = self._verdict(result)
+        result["_days"] = days
         self._store("single", strategy, ticker, result)
         return result
 
@@ -457,7 +460,7 @@ class TestingEngine:
         for strat in strategies:
             logger.info(f"  -> Testing {strat} in comparison loop...")
             cached = self.get_cached("single", strat, ticker)
-            if cached and not force:
+            if cached and cached.get("_days") == days and not force:
                 result = cached
             else:
                 algo = self.selector.algorithms.get(strat)
@@ -476,16 +479,18 @@ class TestingEngine:
                     )
                 result["trades"] = _enrich_trades(result.get("trades", []))
                 result["verdict"] = self._verdict(result)
+                result["_days"] = days
                 # Queue store instead of writing immediately
                 pending_stores.append(("single", strat, ticker, result))
 
+            total_trades = int(result.get("total_trades", 0) or 0)
             leaderboard.append({
                 "strategy":         strat,
-                "return_pct":       result.get("return_pct", 0),
-                "sharpe_ratio":     result.get("sharpe_ratio", 0),
-                "max_drawdown_pct": result.get("max_drawdown_pct", 0),
-                "win_rate":         result.get("win_rate", 0),
-                "total_trades":     result.get("total_trades", 0),
+                "return_pct":       result.get("return_pct", 0) if total_trades else None,
+                "sharpe_ratio":     result.get("sharpe_ratio", 0) if total_trades else None,
+                "max_drawdown_pct": result.get("max_drawdown_pct", 0) if total_trades else None,
+                "win_rate":         result.get("win_rate", 0) if total_trades else None,
+                "total_trades":     total_trades,
                 "verdict":          result.get("verdict", {}).get("pass", False),
             })
 
@@ -499,12 +504,23 @@ class TestingEngine:
             self.results_cache[key] = res
         self._save_results()   # ONE write for all
 
-        leaderboard.sort(key=lambda x: x["sharpe_ratio"], reverse=True)
+        leaderboard.sort(
+            key=lambda row: (
+                row["total_trades"] > 0,
+                row["sharpe_ratio"] if row["sharpe_ratio"] is not None else float("-inf"),
+            ),
+            reverse=True,
+        )
+        eligible = [row for row in leaderboard if row["total_trades"] > 0]
+        eligible.sort(
+            key=lambda row: row["sharpe_ratio"] if row["sharpe_ratio"] is not None else float("-inf"),
+            reverse=True,
+        )
         comparison = {
             "ticker":        ticker,
             "days":          days,
             "leaderboard":   leaderboard,
-            "best_strategy": leaderboard[0]["strategy"] if leaderboard else None,
+            "best_strategy": eligible[0]["strategy"] if eligible else None,
         }
         self._store("comparison", "all", ticker, comparison)
         return comparison

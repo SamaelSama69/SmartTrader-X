@@ -35,6 +35,80 @@ def test_cache_miss_returns_none(engine):
     assert engine.get_cached("single", "nonexistent", "XYZ.NS") is None
 
 
+def test_strategy_comparison_never_selects_a_no_trade_result_as_best(engine):
+    empty = {
+        "return_pct": 0,
+        "sharpe_ratio": 0,
+        "max_drawdown_pct": 0,
+        "win_rate": 0,
+        "total_trades": 0,
+        "_days": 365,
+        "verdict": {"pass": False},
+    }
+    losing_but_traded = {
+        "return_pct": -0.25,
+        "sharpe_ratio": -0.19,
+        "max_drawdown_pct": -1.46,
+        "win_rate": 0.5,
+        "total_trades": 4,
+        "_days": 365,
+        "verdict": {"pass": False},
+    }
+    engine._selector = MagicMock()
+    engine._selector.algorithms = {"empty_strategy": object(), "traded_strategy": object()}
+    engine._fetch = MagicMock(return_value=pd.DataFrame())
+    engine.get_cached = MagicMock(side_effect=[empty, losing_but_traded])
+    result = engine.run_strategy_comparison("BHARTIARTL.NS", days=365)
+    assert result["best_strategy"] == "traded_strategy"
+
+
+def test_strategy_comparison_has_no_winner_when_every_strategy_has_zero_trades(engine):
+    no_trades = {
+        "return_pct": 0,
+        "sharpe_ratio": 0,
+        "max_drawdown_pct": 0,
+        "win_rate": 0,
+        "total_trades": 0,
+        "_days": 365,
+        "verdict": {"pass": False},
+    }
+    engine._selector = MagicMock()
+    engine._selector.algorithms = {"empty_strategy": object()}
+    engine._fetch = MagicMock(return_value=pd.DataFrame())
+    engine.get_cached = MagicMock(return_value=no_trades)
+    result = engine.run_strategy_comparison("BHARTIARTL.NS", days=365)
+    assert result["best_strategy"] is None
+
+
+def test_strategy_comparison_does_not_reuse_cached_result_from_another_period(engine):
+    cached = {
+        "return_pct": 12,
+        "sharpe_ratio": 1.1,
+        "max_drawdown_pct": -5,
+        "win_rate": 0.7,
+        "total_trades": 3,
+        "_days": 180,
+        "verdict": {"pass": True},
+    }
+    engine._selector = MagicMock()
+    engine._selector.algorithms = {"sample_strategy": object()}
+    engine._fetch = MagicMock(return_value=pd.DataFrame({"Close": [100, 101]}))
+    engine._backtester = MagicMock()
+    engine._backtester.backtest_algorithm.return_value = {
+        "return_pct": -2,
+        "sharpe_ratio": -0.2,
+        "max_drawdown_pct": -4,
+        "win_rate": 0.4,
+        "total_trades": 2,
+        "trades": [{"type": "SELL", "profit": -2}],
+        "final_value": 98,
+    }
+    engine.get_cached = MagicMock(return_value=cached)
+    result = engine.run_strategy_comparison("BHARTIARTL.NS", days=365)
+    engine._backtester.backtest_algorithm.assert_called_once()
+    assert result["leaderboard"][0]["return_pct"] == -2
+
+
 def test_list_results_sorted(engine):
     engine._store("single", "strat_a", "TCS.NS", {"return_pct": 10})
     engine._store("walk_forward", "strat_b", "INFY.NS", {"return_pct": 20})

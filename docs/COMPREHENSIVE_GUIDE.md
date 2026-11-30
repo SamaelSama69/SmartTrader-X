@@ -113,8 +113,12 @@ Built-in algorithms based on real profitable traders:
 | Bulls AI Momentum | Bulls.ai style | Bull high-vol | 20-40% |
 | Wood Disruptive | Cathie Wood (ARK) | Growth stocks | 25-50% |
 | Dalio All-Weather | Ray Dalio | All weather | 10-20% |
-| Indian Momentum | VWAP + Supertrend | Indian markets | 20-35% |
+| NSE Daily Momentum (VCP) | Minervini-style momentum + VCP | Indian trending markets | Not validated — run the Testing Lab |
+| VWAP + Supertrend (legacy) | Indian intraday conventions on daily bars | Liquid NSE names | Not validated — run the Testing Lab |
 | Nifty Options Writer | Expiry day strategy | Indian F&O | 20-30% |
+
+> The "Expected Return" figures are rough planning ranges, not measured performance.
+> Only trust results you reproduce yourself in the Testing Lab (with costs enabled).
 
 ### 4. Automatic Algorithm Selection
 System automatically selects the best algorithm based on:
@@ -313,6 +317,9 @@ Opens at `http://localhost:8501`.
 5. **What-If Analysis**: "What if I used X instead of Y?"
 
 ### Example Output:
+
+> Illustrative layout only. These numbers are not measured results for this repo.
+
 | Strategy | Return % | Max Drawdown % | Trades | Win Rate % |
 |----------|----------|-----------------|--------|------------|
 | Buffett Value | 15.3% | -8.2% | 5 | 60% |

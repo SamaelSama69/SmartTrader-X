@@ -6,16 +6,60 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from uuid import uuid4
 
 from recommender.brief import BriefError, write_notes
 from recommender.costs import BROKERS, quote
-from recommender.data import demo_frames, fetch_closes, sector_map
+from recommender.data import (
+    demo_frames,
+    fetch_incremental_closes,
+    load_nse_equity_universe,
+    recommendation_tickers,
+    sector_map,
+)
 from recommender.engine import recommend
+from recommender.evaluation import evaluate_recommendations
 from recommender.ledger import load_book
 from recommender.llm import configured, reachable
 from recommender.models import InvestorProfile
 from recommender.nav import goto
 from recommender.performance import summarize
+from recommender.returns import estimate_exit_scenarios
+from utils.background_jobs import request as request_background_job
+
+
+def _build_live_book(profile, platform, max_loss_pct, max_portfolio_loss_pct, full_market):
+    universe = load_nse_equity_universe()
+    tickers = recommendation_tickers(universe.symbols, full_market=full_market)
+    frames = fetch_incremental_closes(tickers)
+    usable_frames = {
+        ticker: frame
+        for ticker, frame in frames.items()
+        if "Close" in frame.columns and frame["Close"].dropna().size >= 61
+    }
+    if not usable_frames:
+        raise ValueError(
+            f"Price data arrived for {len(frames):,} symbols, but none had 61 usable closes."
+        )
+    book = recommend(
+        usable_frames,
+        profile,
+        sectors=sector_map(list(usable_frames)),
+        platform=platform,
+        max_loss_pct=max_loss_pct,
+        max_portfolio_loss_pct=max_portfolio_loss_pct,
+    )
+    return {
+        "book": book,
+        "listed_equity_count": universe.listed_equity_count,
+        "scanned_equity_count": len(tickers),
+        "price_history_count": len(frames),
+        "usable_history_count": len(usable_frames),
+        "fetched_at": universe.fetched_at,
+        "stale": universe.stale,
+        "series_counts": universe.series_counts,
+        "price_as_of": max(frame.index.max() for frame in usable_frames.values()),
+    }
 
 
 def render_recommendations() -> None:
@@ -38,6 +82,22 @@ def render_recommendations() -> None:
     saved = st.session_state.get("rec_profile")
     saved_risk = saved.risk if saved else "balanced"
     saved_horizon = saved.horizon if saved else "both"
+    max_loss_pct = st.number_input(
+        "Maximum estimated loss per name (% of capital)",
+        min_value=0.1,
+        max_value=10.0,
+        value=float(st.session_state.get("rec_max_loss_pct", 1.0)),
+        step=0.1,
+        help="Share counts are capped so the estimated loss at the stop, including estimated charges and slippage, stays under this limit.",
+    ) / 100
+    max_portfolio_loss_pct = st.number_input(
+        "Maximum estimated loss at all stops (% of capital)",
+        min_value=0.1,
+        max_value=50.0,
+        value=float(st.session_state.get("rec_max_portfolio_loss_pct", 3.0)),
+        step=0.1,
+        help="Caps the combined estimated loss if every open recommendation reaches its stop.",
+    ) / 100
 
     capital, risk, horizon, use_live = st.columns([1.2, 1, 1, 1])
     with capital:
@@ -71,10 +131,22 @@ def render_recommendations() -> None:
             }[key],
         )
     with use_live:
-        live = st.checkbox("Live NSE prices", value=bool(st.session_state.get("rec_live")))
+        live = st.checkbox("Live NSE prices", value=bool(st.session_state.get("rec_live", True)))
+        full_market = st.checkbox(
+            "Scan all NSE listings (slower)",
+            value=bool(st.session_state.get("rec_full_market", False)),
+            disabled=not live,
+            help="The default scans large- and mid-cap names. Enable this to download histories for every NSE equity listing.",
+        )
         max_names = st.number_input(
             "Names", min_value=1, max_value=12, value=int(saved.max_names) if saved else 6
         )
+    platform = st.selectbox(
+        "Broker for estimated buy charges",
+        list(BROKERS),
+        format_func=lambda key: BROKERS[key].name,
+        key="rec_broker",
+    )
 
     profile = InvestorProfile(
         capital=float(amount),
@@ -84,22 +156,83 @@ def render_recommendations() -> None:
     )
 
     if st.button("Build book", type="primary"):
-        try:
-            frames = fetch_closes() if live else demo_frames()
-        except Exception as exc:
-            st.error(f"Price download failed: {exc}")
-            return
-        if not frames:
-            st.error("No prices came back. Uncheck live prices to use the sample market.")
-            return
-        st.session_state.rec_book = recommend(frames, profile, sectors=sector_map(list(frames)))
-        st.session_state.rec_capital = float(amount)
-        st.session_state.rec_live = bool(live)
-        st.session_state.rec_profile = profile
+        if live:
+            st.session_state.rec_build_job = str(uuid4())
+            st.session_state.rec_build_input = (
+                profile, platform, max_loss_pct, max_portfolio_loss_pct, bool(full_market)
+            )
+        else:
+            st.session_state.rec_build_job = None
+            universe = None
+            frames = demo_frames()
+            try:
+                st.session_state.rec_book = recommend(
+                    frames,
+                    profile,
+                    sectors=sector_map(list(frames)),
+                    platform=platform,
+                    max_loss_pct=max_loss_pct,
+                    max_portfolio_loss_pct=max_portfolio_loss_pct,
+                )
+            except (ValueError, KeyError) as exc:
+                st.error(f"Could not build recommendations from sample prices: {exc}")
+                return
+            st.session_state.rec_price_as_of = max(frame.index.max() for frame in frames.values())
+            st.session_state.rec_universe_snapshot = None
+            st.session_state.rec_capital = float(amount)
+            st.session_state.rec_live = False
+            st.session_state.rec_full_market = False
+            st.session_state.rec_profile = profile
+            st.session_state.rec_broker_used = platform
+            st.session_state.rec_max_loss_pct = max_loss_pct * 100
+            st.session_state.rec_max_portfolio_loss_pct = max_portfolio_loss_pct * 100
+            st.session_state.rec_build_limits = (max_loss_pct, max_portfolio_loss_pct)
+
+    job_key = st.session_state.get("rec_build_job")
+    job_input = st.session_state.get("rec_build_input")
+    if job_key and job_input:
+        result, refreshing, job_error = request_background_job(
+            f"recommendations:{job_key}",
+            _build_live_book,
+            *job_input,
+            ttl=24 * 3600,
+        )
+        if refreshing:
+            st.info(
+                "Building recommendations in the background. You can navigate elsewhere; "
+                "the completed book will appear here when you return."
+            )
+        elif job_error:
+            st.error(f"NSE price download or recommendation build failed: {job_error}")
+        elif result and st.session_state.get("rec_build_applied") != job_key:
+            st.session_state.rec_book = result["book"]
+            st.session_state.rec_capital = float(job_input[0].capital)
+            st.session_state.rec_live = True
+            st.session_state.rec_full_market = bool(job_input[4])
+            st.session_state.rec_profile = job_input[0]
+            st.session_state.rec_broker_used = job_input[1]
+            st.session_state.rec_max_loss_pct = job_input[2] * 100
+            st.session_state.rec_max_portfolio_loss_pct = job_input[3] * 100
+            st.session_state.rec_build_limits = (job_input[2], job_input[3])
+            st.session_state.rec_price_as_of = result["price_as_of"]
+            st.session_state.rec_universe_snapshot = {
+                key: result[key]
+                for key in (
+                    "listed_equity_count", "scanned_equity_count",
+                    "price_history_count", "usable_history_count",
+                    "fetched_at", "stale", "series_counts",
+                )
+            }
+            st.session_state.rec_build_applied = job_key
+
+    if job_key and st.session_state.get("rec_build_applied") == job_key:
+        st.success("Background recommendation build complete.")
 
     book = st.session_state.get("rec_book")
     if book is None:
-        st.info("Set the profile, then build the book. Leave live prices off to use the sample market. A local model is not required.")
+        if job_key:
+            return
+        st.info("Set the profile, then build the book. Live NSE prices are on by default; turn them off only for a sample demonstration.")
         return
     capital_used = float(st.session_state.get("rec_capital", amount))
     source = "live NSE prices" if st.session_state.get("rec_live") else "sample market"
@@ -107,21 +240,86 @@ def render_recommendations() -> None:
         f"Built for INR {book.profile.capital:,.0f} · {book.profile.risk} · {book.profile.horizon} · "
         f"{book.profile.max_names} names · {source} · {book.as_of}"
     )
+    price_as_of = st.session_state.get("rec_price_as_of")
+    if price_as_of is not None:
+        st.caption(f"Price history latest session: {pd.Timestamp(price_as_of).date().isoformat()}.")
+    universe_info = st.session_state.get("rec_universe_snapshot")
+    if st.session_state.get("rec_live") and universe_info:
+        st.caption(
+            f"NSE equity master: {universe_info['listed_equity_count']:,} symbols; "
+            f"this build scanned {universe_info['scanned_equity_count']:,} "
+            f"(EQ/BE/BZ; cached {universe_info['fetched_at'][:10]}); "
+            f"price histories received for {universe_info['price_history_count']:,}; "
+            f"{universe_info['usable_history_count']:,} had at least 61 closes and were scored."
+        )
+        if universe_info["stale"]:
+            st.warning("NSE was unreachable; this scan used a stale cached security list.")
+        if universe_info["price_history_count"] < universe_info["listed_equity_count"]:
+            st.warning(
+                f"Yahoo Finance did not return price histories for "
+                f"{universe_info['listed_equity_count'] - universe_info['price_history_count']:,} "
+                "listed symbols. The recommendation ranking covers only the returned usable histories."
+            )
+    st.caption(
+        f"Share sizing reserves estimated {BROKERS.get(st.session_state.get('rec_broker_used', 'zerodha'), BROKERS['zerodha']).name} "
+        "buy-side charges and taxes. Sell-side charges are not reserved in the buy amount."
+    )
+    broker_used = st.session_state.get("rec_broker_used", "zerodha")
+    buys = [item for item in book.recommendations if item.action == "buy"]
+    plan_rows = []
+    scenario_rows = []
+    for item in buys:
+        estimate = estimate_exit_scenarios(item, broker_used)
+        plan_rows.append({
+            "Ticker": item.ticker,
+            "Entry ref. (INR)": round(estimate["reference_entry"], 2),
+            "Est. entry fill (INR)": round(estimate["estimated_entry_fill"], 2),
+            "Shares": estimate["shares"],
+            "Est. buy outlay (INR)": estimate["estimated_buy_outlay"],
+            "Planned stop (INR)": round(estimate["planned_stop"], 2),
+            "Planned target (INR)": round(estimate["planned_target"], 2),
+            "Max hold (days)": estimate["max_hold_days"],
+        })
+        scenario_rows.append({
+            "Ticker": item.ticker,
+            "Est. stop fill (INR)": round(estimate["estimated_stop_fill"], 2),
+            "Net if stop hit (INR)": estimate["stop_net"],
+            "Est. target fill (INR)": round(estimate["estimated_target_fill"], 2),
+            "Net if target hit (INR)": estimate["target_net"],
+            "Net reward/risk": round(estimate["net_reward_risk"], 2),
+        })
+    if plan_rows:
+        st.caption(
+            "Entry reference is the latest close used for sizing. Estimated fills apply 0.10% slippage "
+            "on entry and exit; the planned stop and target are price levels, not broker orders. "
+            "Estimated buy outlay includes buy-side charges."
+        )
+        st.subheader("Trade plan and entry estimate")
+        st.dataframe(pd.DataFrame(plan_rows), hide_index=True, width="stretch")
+        st.caption(
+            "Exit results are estimates after selected-broker delivery charges and modeled slippage. "
+            "They are scenarios, not forecasts; actual fills and charges can differ."
+        )
+        st.subheader("Estimated exit scenarios")
+        st.dataframe(pd.DataFrame(scenario_rows), hide_index=True, width="stretch")
     if not st.session_state.get("rec_live"):
         st.warning(
             "This book uses the built-in sample market, not live NSE prices. "
             "Tick **Live NSE prices** and press **Build book** before you use any number here for an order."
         )
-    if book.profile != profile:
+    if (
+        book.profile != profile
+        or st.session_state.get("rec_broker_used", "zerodha") != platform
+        or st.session_state.get("rec_build_limits") != (max_loss_pct, max_portfolio_loss_pct)
+    ):
         st.warning(
-            "The inputs above have changed since this book was built. The table below is the old book. "
+            "The profile or broker above has changed since this book was built. The table below is the old book. "
             "Press **Build book** to refresh it."
         )
 
     cash_col, regime_col, count_col = st.columns(3)
     cash_col.metric("Cash left", f"INR {book.cash_amount:,.0f}", f"{book.cash_weight:.0%}")
     regime_col.metric("Regime", book.regime.replace("_", " ").title())
-    buys = [item for item in book.recommendations if item.action == "buy"]
     count_col.metric("Buys", str(len(buys)))
 
     table = pd.DataFrame(
@@ -237,6 +435,45 @@ def render_recommendations() -> None:
             for note in book.notes:
                 st.write(note)
 
+    with st.expander("Historical check of these recommendation rules"):
+        st.warning(
+            "Research only—not a forecast. It simulates a shared capital pool and configured fees, but "
+            "does not model partial fills, liquidity/market impact, order rejection, or corporate actions."
+        )
+        eval_platform = st.selectbox(
+            "Cost schedule", list(BROKERS), format_func=lambda key: BROKERS[key].name, key="rec_eval_platform"
+        )
+        if st.button("Run historical check", key="run_rec_eval"):
+            try:
+                history = fetch_closes(period="5y")
+                report = evaluate_recommendations(
+                    history,
+                    book.profile,
+                    sectors=sector_map(list(history)),
+                    platform=eval_platform,
+                )
+                st.session_state.rec_eval_report = report
+                st.session_state.rec_eval_profile = book.profile
+                st.session_state.rec_eval_platform = eval_platform
+            except Exception as exc:
+                st.error(f"Historical check failed: {exc}")
+                return
+        report = st.session_state.get("rec_eval_report")
+        if report and st.session_state.get("rec_eval_profile") == book.profile:
+            st.caption("Historical sample; the next recommendation may perform differently.")
+            st.warning(
+                f"Data covers {report['coverage']['start']} through {report['coverage']['end']} across "
+                f"{report['coverage']['symbols']} symbols. The historical universe is not point-in-time, "
+                "so survivorship bias is possible; this is not an out-of-sample profitability claim."
+            )
+            trades = report["trades"]
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Closed picks", report["closed_trades"])
+            m2.metric("Net positive picks", "—" if report["win_rate"] is None else f"{report['win_rate']:.1%}")
+            m3.metric("Net total across picks", f"INR {report['net_pnl']:,.0f}")
+            st.dataframe(pd.DataFrame(trades), hide_index=True, width="stretch")
+            st.caption("Assumptions: " + "; ".join(f"{k}: {v}" for k, v in report["assumptions"].items()))
+
     _ask_model(book, capital_used)
 
 
@@ -296,4 +533,3 @@ def _holdings_mix() -> dict | None:
     if not rows:
         return None
     return summarize(rows)
-

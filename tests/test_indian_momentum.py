@@ -138,3 +138,112 @@ def test_vcp_detector_rejects_widening():
     
     detector = VCPPatternDetector()
     assert not detector.is_tightening(df)
+
+
+# ─── Entry gates and trade plan ─────────────────────────────────────────────
+
+def _build_setup(bench_slope: float = 0.5, final_high_mult: float = 1.02,
+                 last_volume: int = 10_000):
+    """Uptrend into an 80-day tightening base. Returns (price_df, bench_df)."""
+    n = 300
+    dates = pd.date_range(start='2024-01-01', periods=n, freq='D')
+    rng = np.random.default_rng(7)
+    prices = np.linspace(100, 250, n) + rng.normal(0, 0.5, n)
+    df = pd.DataFrame({
+        'Date': dates,
+        'Close': prices,
+        'High': prices + 1,
+        'Low': prices - 1,
+        'Volume': rng.integers(1000, 5000, n),
+    })
+
+    base_price = float(df.iloc[219]['Close'])
+    for i in range(220, n):
+        df.at[i, 'Close'] = base_price
+        if i < 240:
+            range_pct = 0.15
+        elif i < 260:
+            range_pct = 0.10
+        elif i < 280:
+            range_pct = 0.05
+        else:
+            range_pct = 0.02
+        df.at[i, 'High'] = base_price * (1 + range_pct)
+        df.at[i, 'Low'] = base_price * (1 - range_pct)
+
+    # Final contraction high controls the pivot used by the entry gate.
+    df.loc[df.index[-20:], 'High'] = base_price * final_high_mult
+    df.at[299, 'Volume'] = last_volume
+
+    bench = pd.DataFrame({'Close': np.linspace(100, 100 + 100 * bench_slope, n)})
+    bench.loc[bench.index[220:], 'Close'] = float(bench.iloc[219]['Close'])
+    return df, bench
+
+
+def test_buy_signal_includes_explicit_trade_plan():
+    """A BUY must state its reference entry, ATR stop, target and reward:risk."""
+    strategy = IndianMomentumStrategy()
+    df, bench = _build_setup()
+    result = strategy.analyze_ticker("RELIANCE.NS", df, bench)
+
+    assert result['signal'] == 'BUY'
+    assert result['entry_reference'] == round(result['current_price'], 2)
+    assert result['stop_loss'] < result['entry_reference'] < result['price_target']
+    assert result['risk_reward'] == pytest.approx(4.0, abs=0.05)
+    assert result['stop_distance_pct'] > 0
+    assert result['holding_horizon_days'] == 30
+
+
+def test_buy_blocked_when_stock_lags_its_benchmark():
+    """Relative strength must gate the entry, not just decorate the output."""
+    strategy = IndianMomentumStrategy()
+    df, bench = _build_setup(bench_slope=2.0)
+    result = strategy.analyze_ticker("RELIANCE.NS", df, bench)
+
+    assert result['factors']['rs_score'] < 0
+    assert result['signal'] == 'HOLD'
+    assert 'lagging the benchmark' in result['reason']
+
+
+def test_buy_blocked_when_price_is_overextended_above_the_50ema():
+    """Chasing a vertical move is rejected instead of bought."""
+    strategy = IndianMomentumStrategy()
+    df, bench = _build_setup()
+
+    # Replace the final 15 bars with a smooth +3% per day melt-up.
+    start_price = float(df.loc[df.index[-16], 'Close'])
+    for step, idx in enumerate(df.index[-15:], start=1):
+        price = start_price * (1.03 ** step)
+        df.at[idx, 'Close'] = price
+        df.at[idx, 'High'] = price * 1.005
+        df.at[idx, 'Low'] = price * 0.995
+    df.at[df.index[-1], 'Volume'] = 20_000
+
+    result = strategy.analyze_ticker("RELIANCE.NS", df, bench)
+
+    assert result['factors']['extension_atr'] > strategy.max_extension_atr
+    assert result['signal'] == 'HOLD'
+    assert 'overextended' in result['reason']
+
+
+def test_buy_blocked_when_price_is_well_below_the_pivot():
+    """A base that has not tightened near its pivot is not an entry."""
+    strategy = IndianMomentumStrategy()
+    df, bench = _build_setup(final_high_mult=1.05)
+    result = strategy.analyze_ticker("RELIANCE.NS", df, bench)
+
+    assert result['factors']['pivot_distance_pct'] < -strategy.max_pivot_distance_pct
+    assert result['signal'] == 'HOLD'
+    assert 'below the VCP pivot' in result['reason']
+
+
+def test_trend_break_flag_tracks_the_50ema():
+    strategy = IndianMomentumStrategy()
+    df, bench = _build_setup()
+    result = strategy.analyze_ticker("RELIANCE.NS", df, bench)
+    assert result['factors']['trend_break'] is False
+
+    df = df.copy()
+    df.at[df.index[-1], 'Close'] = float(df['Close'].iloc[-1]) * 0.80
+    result = strategy.analyze_ticker("RELIANCE.NS", df, bench)
+    assert result['factors']['trend_break'] is True

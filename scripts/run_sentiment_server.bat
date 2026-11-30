@@ -1,6 +1,9 @@
 @echo off
 cd /d "%~dp0\.."
 SETLOCAL EnableDelayedExpansion
+set "PY=python"
+if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
+if exist "venv\Scripts\python.exe" set "PY=venv\Scripts\python.exe"
 
 echo ─────────────────────────────────────────────────────────────────────────────
 echo   SmartTrader - Centralized Sentiment Server (FastAPI + FinBERT)
@@ -26,9 +29,9 @@ echo [*] Initializing FinBERT (this may take 10-20 seconds on first run)...
 echo [*] Activity is being logged to: logs\sentiment_server.log
 
 :: Start the server
-.\venv\Scripts\python sentiment_server.py
+"%PY%" sentiment_server.py
 
-if %ERRORLEVEL% NEQ 0 (
+if !ERRORLEVEL! NEQ 0 (
     echo [ERROR] Server failed to start.
     pause
 )

@@ -200,18 +200,33 @@ class AutonomousBot:
                     # Analyze for Smart Exit
                     bench_df = self._fetch_data("^NSEI", "3mo")
                     result = self.momentum_strategy.analyze_ticker(ticker, df, bench_df, sent_score)
-                    c_score = result['factors'].get('contrarian_score', 0)
-                    
+                    factors = result.get('factors', {}) or {}
+                    c_score = factors.get('contrarian_score', 0) or 0
+                    current_price = result.get('current_price') or pos['entry_price']
+
+                    closed_reason = None
+
                     # Smart Exit Rule for LONGs: News is bad, but price is high (Overextended)
                     if pos['signal'] == 'BUY' and c_score < -1.4:
                         logger.info(f"[SMART EXIT] {ticker} is OVEREXTENDED (Score: {c_score:.2f}). Taking profits early.")
-                        self.paper_mgr.close_trade(pos['id'], result['current_price'], reason="SMART", source='BOT')
-                        
+                        closed_reason = "SMART"
+
                     # Smart Exit Rule for SHORTs: News is recovering, but price is low (Bullish Underdog)
                     elif pos['signal'] == 'SHORT' and c_score > 1.4:
                         logger.info(f"[SMART EXIT] {ticker} showing RECOVERY BUZZ (Score: {c_score:.2f}). Covering early.")
-                        self.paper_mgr.close_trade(pos['id'], result['current_price'], reason="SMART", source='BOT')
-                        
+                        closed_reason = "SMART"
+
+                    # Trend-break exit: a swing long whose price closes below the 50-EMA
+                    # is no longer following the trend that justified the entry. Cut it
+                    # while it is still underwater instead of waiting for the hard stop.
+                    elif (pos.get('trade_mode') == 'SWING' and pos['signal'] == 'BUY'
+                          and factors.get('trend_break') and current_price < pos['entry_price']):
+                        logger.info(f"[TREND EXIT] {ticker} closed below its 50-EMA while underwater. Cutting the swing.")
+                        closed_reason = "TREND_BREAK"
+
+                    if closed_reason:
+                        self.paper_mgr.close_trade(pos['id'], current_price, reason=closed_reason, source='BOT')
+
                 except Exception as e:
                     logger.error(f"Smart Exit check failed for {ticker}: {e}")
                     

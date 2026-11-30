@@ -75,7 +75,7 @@ The same dashboard continues into the older trading screens: market pulse, a new
 | Piece | Where it lives | What you get |
 | --- | --- | --- |
 | Book | `recommender/engine.py` | Scores, sleeves, share counts, stops, targets, cash |
-| Prices | `recommender/data.py` | A deterministic sample panel, or Yahoo Finance for the NSE large-cap list |
+| Prices | `recommender/data.py` | A deterministic sample panel, or Yahoo Finance for symbols in NSE's cached equity security master (EQ/BE/BZ series) |
 | Costs | `recommender/costs.py` | A round trip and the smallest ticket under a cost limit |
 | Funds | `recommender/funds.py` | Direct-plan minimums, expense ratio, exit load, and a NAV read from the public feed when you ask for live marks |
 | Chart | `recommender/indicators.py` | RSI, MACD, Bollinger bands, average true range |

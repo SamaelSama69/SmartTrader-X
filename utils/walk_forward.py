@@ -32,13 +32,19 @@ class WalkForwardValidator:
             include_costs=True,
         )
 
-    def make_folds(self, data: pd.DataFrame) -> List[Dict]:
-        """Create expanding train windows followed by fixed test windows."""
-        if len(data) < self.config.train_bars + self.config.test_bars:
+    def make_folds(self, data: pd.DataFrame,
+                   min_train_bars: Optional[int] = None) -> List[Dict]:
+        """Create expanding train windows followed by fixed test windows.
+
+        min_train_bars lets an algorithm declare its own warmup requirement so
+        the first fold is not handed too little history to produce a signal.
+        """
+        train_bars = max(self.config.train_bars, int(min_train_bars or 0))
+        if len(data) < train_bars + self.config.test_bars:
             return []
 
         folds = []
-        start = self.config.train_bars
+        start = train_bars
         fold_id = 1
         while start + self.config.test_bars <= len(data):
             train = data.iloc[:start]
@@ -69,7 +75,8 @@ class WalkForwardValidator:
             return {'error': f"Missing OHLCV columns: {sorted(missing)}"}
 
         data = data.dropna(subset=['Close']).copy()
-        folds = self.make_folds(data)
+        warmup = int(getattr(algorithm, 'min_history_bars', 0) or 0)
+        folds = self.make_folds(data, min_train_bars=warmup)
         if not folds:
             return {'error': 'Insufficient data for walk-forward validation'}
 
@@ -95,6 +102,7 @@ class WalkForwardValidator:
                 'profitable_fold_rate': round(len(profitable) / len(returns), 2),
                 'worst_drawdown_pct': round(float(min(drawdowns, default=0)), 2),
                 'robust_score': round(robust_score, 2),
+                'warmup_bars': warmup,
             }
         }
 
@@ -104,10 +112,14 @@ class WalkForwardValidator:
         position = 0
         shares = 0
         entry_price = 0.0
+        active_sl = None
+        active_tp = None
         trades = []
 
         for i in range(fold['_train_end_pos'], fold['_test_end_pos']):
-            window = data.iloc[:i + 1]
+            # Same execution convention as Backtester.backtest_algorithm: the
+            # signal is computed from bars before i and filled at bar i's close.
+            window = data.iloc[:i]
             row = data.iloc[i]
             price = float(row['Close'])
             date_str = str(data.index[i])[:10]
@@ -129,14 +141,19 @@ class WalkForwardValidator:
                     if trade_value <= capital:
                         capital -= trade_value
                         position = 1
+                        active_sl = signal.get('stop_loss')
+                        active_tp = signal.get('price_target')
                         trades.append({'type': 'BUY', 'date': date_str, 'price': entry_price, 'shares': shares})
 
             elif position == 1:
-                pnl_pct = (price - entry_price) / entry_price * 100
+                # Honour the strategy's own levels when it supplies them; fall back
+                # to the config percentages for strategies that do not.
+                sl_level = active_sl if active_sl is not None else entry_price * (1 - self.config.stop_loss_pct / 100)
+                tp_level = active_tp if active_tp is not None else entry_price * (1 + self.config.take_profit_pct / 100)
                 should_exit = (
                     sig == 'SELL'
-                    or pnl_pct <= -self.config.stop_loss_pct
-                    or pnl_pct >= self.config.take_profit_pct
+                    or price <= sl_level
+                    or price >= tp_level
                     or i == fold['_test_end_pos'] - 1
                 )
                 if should_exit:
@@ -154,6 +171,8 @@ class WalkForwardValidator:
                     })
                     position = 0
                     shares = 0
+                    active_sl = None
+                    active_tp = None
 
             equity = capital + shares * price if position == 1 else capital
             capital_curve.append(equity)

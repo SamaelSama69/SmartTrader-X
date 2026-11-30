@@ -66,13 +66,16 @@ def calculate_vwap(df: pd.DataFrame, anchor: str = 'day') -> pd.Series:
 
     typical_price = (df['High'] + df['Low'] + df['Close']) / 3
 
-    # Detect intraday vs daily data
+    # Detect intraday vs daily data from the actual spacing of the index.
+    # Comparing df.index.freq.n to 1440 misclassified daily data (freq.n == 1
+    # day) as intraday, which made daily "VWAP" equal the day's typical price.
     is_intraday = False
-    if hasattr(df.index, 'freq') and df.index.freq is not None:
-        is_intraday = df.index.freq.n < 60 * 24  # Less than 1-day frequency
-    elif len(df) > 1:
-        delta = (df.index[1] - df.index[0]).total_seconds()
-        is_intraday = delta < 86400  # Less than 1 day between rows
+    if len(df) > 1 and isinstance(df.index, pd.DatetimeIndex):
+        try:
+            spacing = pd.Series(df.index).diff().dropna().median()
+            is_intraday = pd.Timedelta(spacing) < pd.Timedelta(days=1)
+        except Exception:
+            is_intraday = False
 
     if is_intraday and anchor == 'day':
         # True intraday VWAP: reset cumulative sums at each new calendar day
@@ -219,11 +222,12 @@ def calculate_supertrend(df: pd.DataFrame, period: int = 10,
         lo = float(df['Low'].iloc[i])
         cl = float(df['Close'].iloc[i])
         cl_prev = float(df['Close'].iloc[i-1])
+        hl2 = (hi + lo) / 2
 
         if i == period:
             final_upper[i] = float(basic_upper.iloc[i])
             final_lower[i] = float(basic_lower.iloc[i])
-            direction[i] = 1 if cl > final_upper[i] else -1
+            direction[i] = 1 if cl > hl2 else -1
         else:
             # Upper band
             if cl_prev <= final_upper[i-1]:
@@ -237,11 +241,14 @@ def calculate_supertrend(df: pd.DataFrame, period: int = 10,
             else:
                 final_lower[i] = float(basic_lower.iloc[i])
 
-            # Direction
-            if cl <= final_upper[i-1]:
-                direction[i] = -1
-            elif cl >= final_lower[i-1]:
+            # Direction is a state machine: flip only when price closes through the
+            # band the current trend is using as its trailing stop. The previous
+            # rule (flip down whenever close <= upper band) labelled almost every
+            # bar a downtrend, so trend confirmation never fired.
+            if direction[i-1] == -1 and cl > final_upper[i-1]:
                 direction[i] = 1
+            elif direction[i-1] == 1 and cl < final_lower[i-1]:
+                direction[i] = -1
             else:
                 direction[i] = direction[i-1]
 

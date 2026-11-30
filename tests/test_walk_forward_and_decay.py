@@ -37,6 +37,57 @@ def test_walk_forward_validator_creates_out_of_sample_folds():
     assert result["summary"]["profitable_fold_rate"] >= 0.5
 
 
+def test_walk_forward_respects_algorithm_warmup_requirement():
+    """A 180-bar fold is too short for a strategy that needs 200 closes."""
+
+    class Needs200Bars(AlwaysBuyAlgorithm):
+        min_history_bars = 200
+
+    validator = WalkForwardValidator(WalkForwardConfig(train_bars=180, test_bars=60))
+    result = validator.evaluate_algorithm(Needs200Bars(), "RELIANCE.NS", _sample_ohlcv())
+
+    assert "error" not in result
+    assert result["summary"]["warmup_bars"] == 200
+    assert all(fold["train_bars"] >= 200 for fold in result["folds"])
+
+
+def test_walk_forward_uses_the_strategy_supplied_stop():
+    """The fold must exit on the plan's stop, not only the config percentage."""
+    idx = pd.date_range("2024-01-01", periods=10, freq="B")
+    close = [100] * 5 + [100, 100, 99, 99, 99]
+    data = pd.DataFrame({
+        "Open": close,
+        "High": [c + 0.5 for c in close],
+        "Low": [c - 0.5 for c in close],
+        "Close": close,
+        "Volume": [250_000] * 10,
+    }, index=idx)
+
+    class OneShotBuy:
+        name = "OneShotBuy"
+
+        def __init__(self):
+            self.calls = 0
+
+        def analyze(self, ticker, hist):
+            self.calls += 1
+            if self.calls == 1:
+                return {"signal": "BUY", "confidence": 0.8,
+                        "stop_loss": 99.5, "price_target": 110.0}
+            return {"signal": "HOLD", "confidence": 0.0}
+
+    validator = WalkForwardValidator(
+        WalkForwardConfig(train_bars=5, test_bars=5, min_confidence=0.5)
+    )
+    result = validator.evaluate_algorithm(OneShotBuy(), "RELIANCE.NS", data)
+
+    assert "error" not in result
+    assert result["folds"][0]["trades"] == 2   # BUY then stop-out SELL
+    assert result["folds"][0]["return_pct"] < 0
+
+
+
+
 def test_decayed_weights_penalize_recent_underperformance():
     """Verify that recent losses reduce the decayed weight below 1.0."""
     with tempfile.TemporaryDirectory() as tmp:

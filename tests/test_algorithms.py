@@ -66,3 +66,81 @@ def test_run_all_algorithms_uses_regime_detector():
     # Verify the result contains the mocked regime
     assert result.get('market_regime') == 'BULL_TREND', \
         f"Expected market_regime to be BULL_TREND, got {result.get('market_regime')}"
+
+
+def test_indian_momentum_algorithm_trades_in_backtest_without_sentiment():
+    """Missing sentiment data must not silently block every signal in a backtest."""
+    import numpy as np
+    import pandas as pd
+    from strategies.algorithms import IndianMomentumAlgorithm
+
+    n = 120
+    index = pd.date_range("2024-01-01", periods=n, freq="B")
+    closes = np.linspace(100, 200, n)
+    hist = pd.DataFrame({
+        "Open": closes * 0.999,
+        "High": closes * 1.005,
+        "Low": closes * 0.995,
+        "Close": closes,
+        "Volume": np.full(n, 1_000_000),
+    }, index=index)
+    hist.iloc[-1, hist.columns.get_loc("Volume")] = 3_000_000
+
+    algo = IndianMomentumAlgorithm()
+    algo._is_backtesting = True
+    result = algo.analyze("RELIANCE.NS", hist)
+
+    assert result["signal"] == "BUY"
+    assert result["sentiment_applied"] is False
+    assert result["stop_loss"] < result["entry_reference"] < result["price_target"]
+    assert result["risk_reward"] == pytest.approx(3.0, abs=0.05)
+
+
+def test_indian_momentum_algorithm_still_blocks_bad_sentiment():
+    """When sentiment data exists, the gate must still work."""
+    import numpy as np
+    import pandas as pd
+    from strategies.algorithms import IndianMomentumAlgorithm
+
+    n = 120
+    index = pd.date_range("2024-01-01", periods=n, freq="B")
+    closes = np.linspace(100, 200, n)
+    hist = pd.DataFrame({
+        "Open": closes * 0.999,
+        "High": closes * 1.005,
+        "Low": closes * 0.995,
+        "Close": closes,
+        "Volume": np.full(n, 1_000_000),
+    }, index=index)
+    hist.iloc[-1, hist.columns.get_loc("Volume")] = 3_000_000
+
+    algo = IndianMomentumAlgorithm()
+    algo._is_backtesting = True
+    result = algo.analyze("RELIANCE.NS", hist, sentiment_score=-0.8, industry_sentiment=-0.7)
+
+    assert result["sentiment_applied"] is True
+    assert result["signal"] == "HOLD"
+    assert "BUY blocked" in " ".join(result["signals"])
+
+
+def test_normalized_momentum_keeps_plan_when_benchmark_fails(monkeypatch):
+    """A benchmark outage must not erase the trade plan or the analysis."""
+    import strategies.algorithms as alg_mod
+    from strategies.algorithms import NormalizedMomentumAlgorithm
+    from tests.test_indian_momentum import _build_setup
+
+    def network_down(*args, **kwargs):
+        raise RuntimeError("benchmark unavailable")
+
+    monkeypatch.setattr(alg_mod.yf, "Ticker", network_down)
+
+    df, _ = _build_setup()
+    algo = NormalizedMomentumAlgorithm()
+    result = algo.analyze("RELIANCE.NS", df)
+
+    assert "error" not in result
+    assert result["signal"] == "BUY"
+    assert result["entry_reference"] == round(float(df["Close"].iloc[-1]), 2)
+    assert result["stop_loss"] < result["entry_reference"] < result["price_target"]
+    assert result["risk_reward"] == pytest.approx(4.0, abs=0.05)
+    assert result["holding_horizon_days"] == 30

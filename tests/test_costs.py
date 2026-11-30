@@ -3,6 +3,7 @@
 import pytest
 
 from recommender.costs import compare, minimum_ticket, quote
+from recommender.costs import BROKERS
 
 
 def test_zerodha_delivery_on_a_lakh_is_mostly_stt():
@@ -12,6 +13,14 @@ def test_zerodha_delivery_on_a_lakh_is_mostly_stt():
     assert brokerage == 0
     stt = sum(line.amount for line in trip.lines if line.label == "STT")
     assert stt == pytest.approx(205.0)
+
+
+def test_zerodha_dp_and_standard_amc_match_official_schedule():
+    trip = quote("zerodha", 10_000, 10_000)
+    assert trip.side_total("sell") >= 15.34
+    dp = [line.amount for line in trip.lines if line.label == "DP charge"]
+    assert dp == [15.34]
+    assert BROKERS["zerodha"].amc_yearly == 354
 
 
 def test_groww_and_upstox_cost_more_than_zerodha_on_delivery():

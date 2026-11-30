@@ -14,7 +14,14 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-from utils.indian_indicators import calculate_vwap, calculate_supertrend, calculate_cpr, is_expiry_day, is_budget_day
+from utils.indian_indicators import (
+    calculate_vwap,
+    calculate_supertrend,
+    calculate_cpr,
+    calculate_atr,
+    is_expiry_day,
+    is_budget_day,
+)
 from utils.nse_data import convert_to_nse_format
 from utils.multilingual_sentiment import get_sentiment_engine, get_news_aggregator
 from utils.market_regime import IndianMarketRegime
@@ -482,6 +489,8 @@ class IndianMomentumAlgorithm(BaseAlgorithm):
     - Now includes OI (Open Interest) and sentiment filters
     """
 
+    min_history_bars = 60
+
     def __init__(self):
         super().__init__(
             "Indian Momentum",
@@ -490,6 +499,8 @@ class IndianMomentumAlgorithm(BaseAlgorithm):
         self.vwap_period = 1  # Daily VWAP reset
         self.supertrend_period = 10
         self.supertrend_multiplier = 3.0
+        self.stop_atr = 1.5
+        self.target_rr = 3.0
         self.sentiment_engine = get_sentiment_engine()
         self.news_aggregator = get_news_aggregator()
         self._nse_fetcher = None
@@ -531,6 +542,7 @@ class IndianMomentumAlgorithm(BaseAlgorithm):
 
             price_up = False
             price_down = False
+            vwap_distance = None
 
             if not pd.isna(current_vwap):
                 vwap_distance = ((current_price - current_vwap) / current_vwap) * 100
@@ -631,9 +643,15 @@ class IndianMomentumAlgorithm(BaseAlgorithm):
                 initial_signal = 'HOLD'
 
             # 6. Sentiment Filter
-            # Only take BUY if sentiment is positive
+            # Sentiment is optional. When it is unavailable (backtests, or a failed
+            # news fetch) the inputs stay at 0.0 — skip the gate instead of silently
+            # blocking every trade, which made backtests report zero trades.
+            sentiment_available = sentiment_score != 0.0 or industry_sentiment != 0.0
+
             if initial_signal == 'BUY':
-                if not (sentiment_score > 0.05 and industry_sentiment > 0.05):
+                if not sentiment_available:
+                    signals.append("Sentiment filter skipped (no sentiment data)")
+                elif not (sentiment_score > 0.05 and industry_sentiment > 0.05):
                     initial_signal = 'HOLD'
                     signals.append(f"Sentiment filter: BUY blocked (sentiment={sentiment_score:.2f}, industry={industry_sentiment:.2f})")
                 else:
@@ -641,13 +659,40 @@ class IndianMomentumAlgorithm(BaseAlgorithm):
 
             # Only take SELL if sentiment is negative
             elif initial_signal == 'SELL':
-                if not (sentiment_score < -0.05 and industry_sentiment < -0.05):
+                if not sentiment_available:
+                    signals.append("Sentiment filter skipped (no sentiment data)")
+                elif not (sentiment_score < -0.05 and industry_sentiment < -0.05):
                     initial_signal = 'HOLD'
                     signals.append(f"Sentiment filter: SELL blocked (sentiment={sentiment_score:.2f}, industry={industry_sentiment:.2f})")
                 else:
                     signals.append(f"Sentiment confirmed SELL (sentiment={sentiment_score:.2f}, industry={industry_sentiment:.2f})")
 
             signal = initial_signal
+
+            # 7. Explicit trade plan. Without these levels the backtester falls back
+            # to fixed -10%/+20% exits that do not match how the strategy trades.
+            atr_series = calculate_atr(hist, 14)
+            atr_value = None
+            if not atr_series.empty:
+                last_atr = atr_series.iloc[-1]
+                if pd.notna(last_atr) and float(last_atr) > 0:
+                    atr_value = float(last_atr)
+            if atr_value is None:
+                atr_value = max(current_price * 0.01, 0.01)
+
+            stop_loss = None
+            price_target = None
+            risk_reward = None
+            if signal == 'BUY':
+                stop_loss = round(current_price - self.stop_atr * atr_value, 2)
+                price_target = round(current_price + self.stop_atr * self.target_rr * atr_value, 2)
+            elif signal in ('SELL', 'SHORT'):
+                stop_loss = round(current_price + self.stop_atr * atr_value, 2)
+                price_target = round(current_price - self.stop_atr * self.target_rr * atr_value, 2)
+            if stop_loss is not None and price_target is not None:
+                risk = abs(current_price - stop_loss)
+                if risk > 0:
+                    risk_reward = round(abs(price_target - current_price) / risk, 2)
 
             # Normalize confidence against 4-point buy threshold
             buy_threshold = 4
@@ -664,11 +709,19 @@ class IndianMomentumAlgorithm(BaseAlgorithm):
                 'signals': signals,
                 'sentiment_score': sentiment_score,
                 'industry_sentiment': industry_sentiment,
+                'stop_loss': stop_loss,
+                'price_target': price_target,
+                'entry_reference': round(current_price, 2),
+                'risk_reward': risk_reward,
+                'sentiment_applied': sentiment_available,
                 'metrics': {
                     'current_price': round(current_price, 2),
                     'vwap': round(current_vwap, 2) if not pd.isna(current_vwap) else None,
                     'vwap_distance_pct': round(vwap_distance, 2) if not pd.isna(current_vwap) else None,
                     'volume_ratio': round(volume_ratio, 2),
+                    'atr': round(atr_value, 2),
+                    'stop_loss': stop_loss,
+                    'price_target': price_target,
                     'supertrend_direction': 'UP' if current_direction == 1 else 'DOWN',
                     'cpr_tc': round(cpr.get('tc', 0), 2) if cpr else None,
                     'cpr_bc': round(cpr.get('bc', 0), 2) if cpr else None,
@@ -1206,6 +1259,8 @@ class NormalizedMomentumAlgorithm(BaseAlgorithm):
     High-performance momentum strategy combining normalized returns, VCP, and Trend.
     Evidence-based: outperforms broad NSE indices in bull/trending markets.
     """
+    min_history_bars = 200
+
     def __init__(self):
         super().__init__("Normalized Momentum", "Momentum Scoring + VCP + Trend Filter")
         from strategies.indian_momentum import IndianMomentumStrategy
@@ -1222,48 +1277,69 @@ class NormalizedMomentumAlgorithm(BaseAlgorithm):
                 return {'error': 'History is empty'}
 
             # Cache benchmark data for 1 hour to avoid repeated downloads
-            if (self._bench_cache is None or 
-                self._bench_time is None or 
+            if (self._bench_cache is None or
+                self._bench_time is None or
                 (datetime.now() - self._bench_time) > timedelta(hours=1)):
                 logger.info("Downloading benchmark data (^NSEI)...")
-                bench_data = yf.Ticker("^NSEI").history(period='2y')
+                try:
+                    bench_data = yf.Ticker("^NSEI").history(period='2y')
+                except Exception as exc:
+                    logger.warning(f"Benchmark download failed: {exc}")
+                    bench_data = pd.DataFrame()
                 if bench_data.empty:
-                    return {'error': 'Benchmark data (^NSEI) is empty'}
+                    # Do not fail the whole analysis: relative strength is a gate,
+                    # not a prerequisite for reading the price panel.
+                    logger.warning("Benchmark data (^NSEI) unavailable — relative-strength gate skipped")
                 # Standardize to timezone-naive to avoid alignment issues
-                if bench_data.index.tz is not None:
+                elif getattr(bench_data.index, 'tz', None) is not None:
                     bench_data.index = bench_data.index.tz_convert(None)
                 self._bench_cache = bench_data
                 self._bench_time = datetime.now()
-            
+
             # Standardize hist index to timezone-naive
             hist_copy = hist.copy()
-            if hist_copy.index.tz is not None:
+            if getattr(hist_copy.index, 'tz', None) is not None:
                 hist_copy.index = hist_copy.index.tz_convert(None)
-                
-            # Align benchmark data with the specific timeframe of hist
+
+            # Align benchmark data with the specific timeframe of hist. If the
+            # indexes are not comparable (e.g. a caller passes a RangeIndex),
+            # skip the benchmark rather than failing the whole analysis.
             last_date = hist_copy.index[-1]
-            aligned_bench = self._bench_cache[self._bench_cache.index <= last_date]
-            
-            if aligned_bench.empty:
-                # If bench is empty for this date, maybe the bench data doesn't go back far enough
-                # or there's a serious alignment issue. Return result without bench for now.
-                result = self.strategy.analyze_ticker(ticker, hist, None)
+            if self._bench_cache.empty:
+                aligned_bench = self._bench_cache
             else:
-                result = self.strategy.analyze_ticker(ticker, hist, aligned_bench)
+                try:
+                    aligned_bench = self._bench_cache[self._bench_cache.index <= last_date]
+                except TypeError:
+                    aligned_bench = self._bench_cache.iloc[:0]
+
+            if aligned_bench.empty:
+                # Benchmark missing or not overlapping this window. Analyze without
+                # it; the strategy records that relative strength was unavailable.
+                result = self.strategy.analyze_ticker(ticker, hist_copy, None)
+            else:
+                result = self.strategy.analyze_ticker(ticker, hist_copy, aligned_bench)
             
             if not result:
                 return {'error': 'Strategy returned empty result'}
 
-            # Map result to algorithm format
+            # Map result to algorithm format. Keep the full trade plan so callers
+            # (Testing Lab, paper trading) see the same levels the strategy used.
+            signal = result.get('signal', 'HOLD')
             return {
                 'algorithm': self.name,
-                'signal': result.get('signal', 'HOLD'),
+                'signal': signal,
                 'confidence': result.get('confidence', 0.0),
-                'score': 4 if result.get('signal') == 'BUY' else -4 if result.get('signal') == 'SELL' else 0,
+                'score': 4 if signal == 'BUY' else -4 if signal in ('SELL', 'SHORT') else 0,
                 'signals': [result.get('reason', '')],
                 'metrics': result.get('factors', {}),
+                'current_price': result.get('current_price'),
+                'entry_reference': result.get('entry_reference'),
                 'stop_loss': result.get('stop_loss'),
-                'price_target': result.get('price_target')
+                'price_target': result.get('price_target'),
+                'risk_reward': result.get('risk_reward'),
+                'stop_distance_pct': result.get('stop_distance_pct'),
+                'holding_horizon_days': result.get('holding_horizon_days'),
             }
         except Exception as e:
             logger.error(f"Error in NormalizedMomentumAlgorithm.analyze: {e}")

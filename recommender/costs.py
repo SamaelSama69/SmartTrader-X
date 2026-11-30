@@ -21,7 +21,7 @@ SEBI = 0.000001
 GST = 0.18
 STAMP_FUND = 0.00005
 
-SCHEDULE_AS_OF = "Equity cards as published in early 2026. Delivery and intraday only."
+SCHEDULE_AS_OF = "Broker fee schedules are estimates; confirm current charges before trading."
 
 
 @dataclass(frozen=True)
@@ -52,8 +52,8 @@ BROKERS: dict[str, BrokerSchedule] = {
         intraday_floor=0.0,
         dp_per_scrip=15.34,
         dp_includes_gst=True,
-        amc_yearly=300.0,
-        note="Delivery brokerage is zero. DP is ₹15.34 per scrip on a sell, GST included. AMC is ₹300 a year before GST unless the account qualifies as a basic services demat account.",
+        amc_yearly=354.0,
+        note="Official Zerodha charges page: ₹15.34 DP per scrip on a sell (GST included); standard AMC ₹300/year plus GST (₹354), charged quarterly. First year is free for eligible resident individuals; BSDA accounts have tiered AMC. Source: https://zerodha.com/charges/ .",
     ),
     "groww": BrokerSchedule(
         key="groww",

@@ -20,6 +20,9 @@ class Holding:
     name: str
     units: float
     average_price: float
+    fill_date: str | None = None
+    planned_stop: float | None = None
+    planned_target: float | None = None
 
     def __post_init__(self) -> None:
         self.holder = self.holder.strip() or "Primary"
@@ -30,6 +33,10 @@ class Holding:
             raise ValueError("units must be positive")
         if self.average_price <= 0:
             raise ValueError("average price must be positive")
+        if self.planned_stop is not None and self.planned_stop <= 0:
+            raise ValueError("planned stop must be positive")
+        if self.planned_target is not None and self.planned_target <= 0:
+            raise ValueError("planned target must be positive")
         self.symbol = self.symbol.strip().upper()
         if self.kind == "equity" and not (self.symbol.endswith(".NS") or self.symbol.endswith(".BO")):
             self.symbol = f"{self.symbol}.NS"
@@ -56,6 +63,44 @@ def save_book(path: Path, holdings: list[Holding]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = [asdict(row) for row in holdings]
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def add_or_merge_holding(holdings: list[Holding], added: Holding) -> list[Holding]:
+    """Merge identical equity/fund positions with matching research exits.
+
+    Different planned exit levels remain separate lots. Merged holdings preserve
+    the earliest known fill date; their weighted average price reflects all units.
+    """
+    for current in holdings:
+        if (
+            current.holder == added.holder
+            and current.platform == added.platform
+            and current.kind == added.kind
+            and current.symbol == added.symbol
+            and current.planned_stop == added.planned_stop
+            and current.planned_target == added.planned_target
+        ):
+            old_units = current.units
+            new_units = added.units
+            current.average_price = round(
+                (old_units * current.average_price + new_units * added.average_price)
+                / (old_units + new_units),
+                4,
+            )
+            current.units = old_units + new_units
+            if current.fill_date is None:
+                current.fill_date = added.fill_date
+            return holdings
+    return [*holdings, added]
+
+
+def replace_holding(holdings: list[Holding], index: int, replacement: Holding) -> list[Holding]:
+    """Return holdings with exactly one lot replaced, without mutating the input list."""
+    if index < 0 or index >= len(holdings):
+        raise IndexError("holding index out of range")
+    updated = list(holdings)
+    updated[index] = replacement
+    return updated
 
 
 def sample_book() -> list[Holding]:

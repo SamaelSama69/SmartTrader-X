@@ -61,7 +61,7 @@ class PDFReportGenerator:
         
         t = Table(metric_data, colWidths=[200, 100])
         t.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.hexColor("#1A1C24")),
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#1A1C24")),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
             ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
             ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
@@ -89,7 +89,7 @@ class PDFReportGenerator:
         if len(trade_data) > 1:
             t2 = Table(trade_data, colWidths=[100, 80, 80, 80, 100])
             t2.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.hexColor("#1A1C24")),
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#1A1C24")),
                 ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
                 ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
                 ('GRID', (0, 0), (-1, -1), 0.5, colors.grey)

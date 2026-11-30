@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
+from recommender.costs import quote
 from recommender.models import (
     InvestorProfile,
     LeftOut,
@@ -27,11 +28,11 @@ POLICIES = {
 
 
 def score_frame(ticker: str, frame: pd.DataFrame, sector: str = "other") -> NameScore | None:
-    """Score one symbol. Returns None when there are fewer than 60 closes."""
+    """Score one symbol. Returns None when there are fewer than 61 closes."""
     if frame is None or frame.empty or "Close" not in frame.columns:
         return None
     close = frame["Close"].dropna()
-    if len(close) < 60:
+    if len(close) < 61:
         return None
 
     last = float(close.iloc[-1])
@@ -66,6 +67,10 @@ def recommend(
     profile: InvestorProfile,
     sectors: dict[str, str] | None = None,
     regime: str | None = None,
+    platform: str = "zerodha",
+    max_loss_pct: float = 0.01,
+    max_portfolio_loss_pct: float = 0.03,
+    slippage_bps: float = 10.0,
 ) -> RecommendationBook:
     """Build a recommendation book from close-price frames."""
     sectors = sectors or {}
@@ -91,9 +96,26 @@ def recommend(
     chosen = _select(scored, profile, policy)
     recommendations = [_size(row, sleeve, profile, policy, regime) for row, sleeve in chosen]
     recommendations.extend(_avoids(scored, {row.ticker for row, _ in chosen}, regime))
-    cash_amount, dropped = _allocate(recommendations, profile, policy["cash"])
+    if (
+        not 0 < max_loss_pct <= 0.10
+        or not 0 < max_portfolio_loss_pct <= 0.50
+        or slippage_bps < 0
+    ):
+        raise ValueError("loss limits must be positive and within supported bounds; slippage non-negative")
+    cash_amount, dropped = _allocate(
+        recommendations, profile, policy["cash"], platform, max_loss_pct,
+        slippage_bps, max_portfolio_loss_pct
+    )
     dropped_ids = {id(item) for item, _ in dropped}
     recommendations = [item for item in recommendations if id(item) not in dropped_ids]
+    for item in recommendations:
+        if item.action == "buy" and item.shares == 0:
+            item.action = "watch"
+            item.weight = 0.0
+            item.amount = 0.0
+            item.reasons.append(
+                "Not sized: the selected per-name or portfolio stop-loss budget cannot carry one whole share."
+            )
 
     notes = [
         "Research ranking only. This book does not place a broker order.",
@@ -262,7 +284,9 @@ def _size(row: NameScore, sleeve: str, profile: InvestorProfile, policy: dict, r
 
 
 def _allocate(
-    recommendations: list[Recommendation], profile: InvestorProfile, cash_floor: float
+    recommendations: list[Recommendation], profile: InvestorProfile, cash_floor: float,
+    platform: str = "zerodha", max_loss_pct: float = 0.01, slippage_bps: float = 10.0,
+    max_portfolio_loss_pct: float = 0.03,
 ) -> tuple[float, list[tuple[Recommendation, float]]]:
     """Size whole shares and return cash left plus each name the capital cannot buy.
 
@@ -278,12 +302,51 @@ def _allocate(
         poor = [
             (item, float(weight))
             for item, weight in zip(buys, weights)
-            if not item.last_price or profile.capital * float(weight) < item.last_price
+            if (
+                not item.last_price
+                or profile.capital * float(weight)
+                < item.last_price + quote(platform, item.last_price, product="delivery").side_total("buy")
+                or (
+                    item.stop is not None
+                    and max(
+                        0.0,
+                        item.last_price * (1 + slippage_bps / 10_000)
+                        - item.stop * (1 - slippage_bps / 10_000)
+                        + quote(
+                            platform,
+                            item.last_price * (1 + slippage_bps / 10_000),
+                            item.stop * (1 - slippage_bps / 10_000),
+                            "delivery",
+                        ).total,
+                    )
+                    > profile.capital * max_loss_pct
+                )
+            )
         ]
         if not poor:
             for item, weight in zip(buys, weights):
                 amount = profile.capital * float(weight)
                 shares = int(amount // item.last_price)
+                while shares > 0:
+                    ticket = shares * item.last_price
+                    buy_cost = quote(platform, ticket, product="delivery").side_total("buy")
+                    entry = item.last_price * (1 + slippage_bps / 10_000)
+                    stop_fill = item.stop * (1 - slippage_bps / 10_000) if item.stop else item.last_price
+                    buy_value = entry * shares
+                    stop_value = stop_fill * shares
+                    stop_costs = quote(platform, buy_value, stop_value, "delivery").total
+                    loss_at_stop = max(0.0, buy_value - stop_value + stop_costs)
+                    risk_used = sum(
+                        _estimated_stop_loss(row, row.shares, platform, slippage_bps)
+                        for row in buys if row.shares > 0 and row is not item
+                    )
+                    if (
+                        ticket + buy_cost <= amount
+                        and loss_at_stop <= profile.capital * max_loss_pct
+                        and risk_used + loss_at_stop <= profile.capital * max_portfolio_loss_pct
+                    ):
+                        break
+                    shares -= 1
                 item.shares = shares
                 item.amount = round(shares * item.last_price, 2)
                 item.weight = round(item.amount / profile.capital, 4)
@@ -294,6 +357,13 @@ def _allocate(
         dropped.append((item, float(np.ceil(item.last_price / weight / 1000) * 1000)))
         buys = [row for row in buys if row is not item]
     return profile.capital - sum(item.amount for item in buys), dropped
+
+
+def _estimated_stop_loss(item: Recommendation, shares: int, platform: str, slippage_bps: float) -> float:
+    entry = item.last_price * (1 + slippage_bps / 10_000)
+    stop = item.stop * (1 - slippage_bps / 10_000) if item.stop else item.last_price
+    buy_value, sell_value = entry * shares, stop * shares
+    return max(0.0, buy_value - sell_value + quote(platform, buy_value, sell_value, "delivery").total)
 
 
 def _avoids(scored: list[NameScore], held: set[str], regime: str) -> list[Recommendation]:
@@ -355,4 +425,3 @@ def _risks(row: NameScore, sleeve: str) -> list[str]:
 
 def _bare(ticker: str) -> str:
     return ticker.replace(".NS", "").replace(".BO", "")
-

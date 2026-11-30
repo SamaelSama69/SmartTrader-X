@@ -8,6 +8,15 @@ import streamlit as st
 _KEEP = object()
 
 
+def walkthrough_ticker_options(market_tickers, book):
+    """Keep recommendation names selectable even when outside the lab universe."""
+    options = list(market_tickers)
+    for item in getattr(book, "recommendations", []) if book else []:
+        if item.action == "buy" and item.ticker not in options:
+            options.append(item.ticker)
+    return options
+
+
 def goto(page: str, ticker: str | None | object = _KEEP) -> None:
     """Move the sidebar to ``page`` on the next run.
 
@@ -20,7 +29,7 @@ def goto(page: str, ticker: str | None | object = _KEEP) -> None:
     if ticker is _KEEP:
         return
     st.session_state.ticket_ticker = ticker
-    if ticker and page == "🧪 Testing Lab":
+    if ticker and page in {"🧪 Testing Lab", "?? Testing Lab"}:
         st.session_state.lab_ticker = ticker
 
 
