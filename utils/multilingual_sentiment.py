@@ -17,13 +17,86 @@ import feedparser
 from bs4 import BeautifulSoup
 from urllib.parse import quote
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import concurrent.futures
+import math
 import time
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+# Market Pulse only shows the current and previous calendar day. A slice of the
+# feed is reserved for headlines from the last hour so a long list of yesterday's
+# articles cannot bury breaking news.
+MARKET_NEWS_LOOKBACK_DAYS = 2
+MARKET_NEWS_LAST_HOUR_SHARE = 0.30
+
+
+def _parse_news_timestamp(value) -> Optional[datetime]:
+    """Parse RSS, NewsAPI, and Finnhub timestamps into an aware datetime."""
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, (int, float)):
+        moment = datetime.fromtimestamp(value, tz=timezone.utc)
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            moment = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            try:
+                moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+    if moment.tzinfo is None:
+        # Bare timestamps come from feeds using the machine's local time.
+        moment = moment.astimezone()
+    return moment
+
+
+def _market_news_cutoff(now: datetime) -> datetime:
+    start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_of_today - timedelta(days=MARKET_NEWS_LOOKBACK_DAYS - 1)
+
+
+def select_recent_market_news(
+    items: List[Dict],
+    *,
+    now: Optional[datetime] = None,
+    limit: int = 100,
+    last_hour_share: float = MARKET_NEWS_LAST_HOUR_SHARE,
+) -> List[Dict]:
+    """Keep only today/yesterday headlines and reserve a last-hour quota.
+
+    ``items`` entries need a ``published`` field. Undated or unparsable items are
+    dropped rather than risk showing stale news. Up to ``last_hour_share`` of the
+    result is taken from the last hour first; the remainder is filled from the
+    two-day window, newest first.
+    """
+    moment = now or datetime.now().astimezone()
+    cutoff = _market_news_cutoff(moment)
+    last_hour = moment - timedelta(hours=1)
+
+    dated: list[tuple[datetime, Dict]] = []
+    for item in items:
+        published = _parse_news_timestamp(item.get("published"))
+        if published is None or published < cutoff or published > moment + timedelta(hours=1):
+            continue
+        dated.append((published, item))
+    if not dated:
+        return []
+    dated.sort(key=lambda pair: pair[0], reverse=True)
+    recent = [item for _, item in dated][:limit]
+
+    quota = max(1, math.ceil(len(recent) * last_hour_share))
+    freshest = [item for published, item in dated if published >= last_hour][:quota]
+    chosen_ids = {id(item) for item in freshest}
+    chosen = list(freshest)
+    chosen.extend(item for item in recent if id(item) not in chosen_ids)
+    return chosen[:limit]
 
 class Language(Enum):
     ENGLISH = "en"

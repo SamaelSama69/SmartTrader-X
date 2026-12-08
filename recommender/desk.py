@@ -501,7 +501,7 @@ def render_holdings() -> None:
     current.metric("Marked value", f"INR {frame['Value'].sum():,.0f}", f"INR {frame['Open P&L'].sum():,.0f}")
     people.metric("Holders", str(frame["Holder"].nunique()))
     st.dataframe(frame, hide_index=True, width="stretch")
-    chart = go.Figure(go.Bar(x=list(by_holder), y=list(by_holder.values()), marker_color="#00D1FF"))
+    chart = go.Figure(go.Bar(x=list(by_holder), y=list(by_holder.values()), marker_color="#38BDF8"))
     chart.update_layout(template="plotly_dark", height=320, margin=dict(l=10, r=10, t=30, b=10), title="Marked value by holder")
     st.plotly_chart(chart, width="stretch")
 
@@ -572,20 +572,20 @@ def _chart(frame: pd.DataFrame, reading: dict) -> go.Figure:
             low=frame["Low"],
             close=frame["Close"],
             name="Price",
-            increasing_line_color="#00FFA3",
+            increasing_line_color="#34D399",
             decreasing_line_color="#FF4B4B",
         ),
         row=1,
         col=1,
     )
-    figure.add_trace(go.Scatter(x=frame.index, y=reading["sma20_series"], name="SMA 20", line=dict(color="#00D1FF", width=1)), row=1, col=1)
+    figure.add_trace(go.Scatter(x=frame.index, y=reading["sma20_series"], name="SMA 20", line=dict(color="#38BDF8", width=1)), row=1, col=1)
     figure.add_trace(go.Scatter(x=frame.index, y=reading["sma50_series"], name="SMA 50", line=dict(color="#FFA500", width=1)), row=1, col=1)
     bands = bollinger(frame["Close"])
     figure.add_trace(go.Scatter(x=frame.index, y=bands["upper"], name="Bollinger upper", line=dict(color="#8899aa", width=1, dash="dot")), row=1, col=1)
     figure.add_trace(go.Scatter(x=frame.index, y=bands["lower"], name="Bollinger lower", line=dict(color="#8899aa", width=1, dash="dot")), row=1, col=1)
     if "Volume" in frame.columns:
         figure.add_trace(go.Bar(x=frame.index, y=frame["Volume"], name="Volume", marker_color="#445"), row=2, col=1)
-    figure.add_trace(go.Scatter(x=frame.index, y=reading["rsi_series"], name="RSI", line=dict(color="#00FFA3", width=1)), row=3, col=1)
+    figure.add_trace(go.Scatter(x=frame.index, y=reading["rsi_series"], name="RSI", line=dict(color="#34D399", width=1)), row=3, col=1)
     figure.add_trace(go.Scatter(x=frame.index, y=reading["macd_series"], name="MACD", line=dict(color="#FF4B4B", width=1)), row=4, col=1)
     figure.update_layout(template="plotly_dark", height=720, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=20, b=10))
     return figure

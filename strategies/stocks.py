@@ -561,10 +561,12 @@ class OpeningRangeBreakout:
         Generate ORB signal for ticker.
         Returns signal dict with BUY/SELL/HOLD and stop/target levels.
         """
-        from datetime import datetime
         import pytz
         logger = logging.getLogger(__name__)
 
+        # Use the module-level ``datetime`` so callers can freeze time
+        # (tests patch ``strategies.stocks.datetime``); a local import would
+        # rebind the real class and silently bypass the patch.
         now_ist = datetime.now(self.ist)
 
         # Don't generate new signals after 1:30 PM IST

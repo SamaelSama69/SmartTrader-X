@@ -4,13 +4,55 @@ Replaces the broken record_trade_history(ticker, signal, 0.0) calls.
 """
 import sqlite3
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
+import os
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path(__file__).resolve().parents[1] / 'memory' / 'paper_trades.db'
+_DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / 'memory' / 'paper_trades.db'
+
+
+def _trading_days_elapsed(opened_at, now=None) -> int:
+    """Count NSE trading days between ``opened_at`` and ``now``.
+
+    Weekends and the published NSE holiday calendar are excluded. If the date
+    cannot be parsed the elapsed count is 0, which prevents an erroneous exit.
+    """
+    try:
+        start = datetime.fromisoformat(str(opened_at)).date()
+    except (TypeError, ValueError):
+        return 0
+    end = (now or datetime.now()).date()
+    if end <= start:
+        return 0
+
+    holidays = set()
+    try:
+        from indian_config import get_nse_holidays
+        for year in range(start.year, end.year + 1):
+            holidays.update(str(day) for day in get_nse_holidays(year))
+    except Exception:
+        logger.debug("NSE holiday calendar unavailable; counting weekdays only", exc_info=True)
+
+    count = 0
+    cursor = start + timedelta(days=1)
+    while cursor <= end:
+        if cursor.weekday() < 5 and cursor.strftime('%Y-%m-%d') not in holidays:
+            count += 1
+        cursor += timedelta(days=1)
+    return count
+
+
+def _resolve_db_path() -> Path:
+    """Return the paper-trade database path.
+
+    ``SMARTTRADER_PAPER_DB`` lets tests (and alternate deployments) point at a
+    throwaway file so a mocked fill can never be written into the live ledger.
+    """
+    override = os.getenv("SMARTTRADER_PAPER_DB")
+    return Path(override) if override else _DEFAULT_DB_PATH
 
 CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS paper_trades (
@@ -31,7 +73,9 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     prediction_id TEXT,
     strategy TEXT DEFAULT 'unknown',
     trade_mode TEXT DEFAULT 'SWING',
-    is_manual BOOLEAN DEFAULT 0
+    is_manual BOOLEAN DEFAULT 0,
+    holding_horizon_days INTEGER,
+    cap_eligible BOOLEAN DEFAULT 0
 )
 """
 
@@ -49,7 +93,9 @@ CREATE TABLE IF NOT EXISTS action_logs (
 class PaperTradeManager:
     def __init__(self):
         # Use check_same_thread=False for Streamlit multi-threading compatibility
-        self.conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+        self.db_path = _resolve_db_path()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.execute(CREATE_SQL)
         self.conn.execute(ACTIONS_SQL)
         
@@ -66,6 +112,10 @@ class PaperTradeManager:
         except sqlite3.OperationalError: pass
         try: self.conn.execute("ALTER TABLE paper_trades ADD COLUMN is_manual BOOLEAN DEFAULT 0")
         except sqlite3.OperationalError: pass
+        try: self.conn.execute("ALTER TABLE paper_trades ADD COLUMN holding_horizon_days INTEGER")
+        except sqlite3.OperationalError: pass
+        try: self.conn.execute("ALTER TABLE paper_trades ADD COLUMN cap_eligible BOOLEAN DEFAULT 0")
+        except sqlite3.OperationalError: pass
             
         self.conn.commit()
 
@@ -77,19 +127,22 @@ class PaperTradeManager:
         )
         self.conn.commit()
 
-    def open_trade(self, ticker, signal, entry_price, shares, stop_loss, target, sector=None, asset_type='EQUITY', source='BOT', prediction_id='', strategy='unknown', trade_mode='SWING', is_manual=False):
+    def open_trade(self, ticker, signal, entry_price, shares, stop_loss, target, sector=None, asset_type='EQUITY', source='BOT', prediction_id='', strategy='unknown', trade_mode='SWING', is_manual=False, holding_horizon_days=None, cap_eligible=False):
         trade_id = f"{ticker}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         is_man_int = 1 if is_manual else 0
+        cap_int = 1 if (cap_eligible and not is_manual) else 0
         self.conn.execute(
-            "INSERT INTO paper_trades (id, ticker, signal, entry_price, shares, stop_loss, target, opened_at, status, sector, asset_type, prediction_id, strategy, trade_mode, is_manual) VALUES (?,?,?,?,?,?,?,?,'OPEN',?,?,?,?,?,?)",
+            "INSERT INTO paper_trades (id, ticker, signal, entry_price, shares, stop_loss, target, opened_at, status, sector, asset_type, prediction_id, strategy, trade_mode, is_manual, holding_horizon_days, cap_eligible) VALUES (?,?,?,?,?,?,?,?,'OPEN',?,?,?,?,?,?,?,?)",
             (trade_id, ticker, signal, entry_price, shares, stop_loss, target,
-             datetime.now().isoformat(), sector, asset_type, prediction_id, strategy, trade_mode, is_man_int)
+             datetime.now().isoformat(), sector, asset_type, prediction_id, strategy, trade_mode, is_man_int,
+             holding_horizon_days, cap_int)
         )
         self.conn.commit()
         
         # Log to Actions Hub
         mode_str = "MANUAL " if is_manual else ""
-        self.log_action(ticker, f"OPEN_{signal}", f"{mode_str}{trade_mode} | Price: ₹{entry_price:.2f}, Qty: {shares}, SL: {stop_loss}, TP: {target}", source=source)
+        horizon_str = f" | Horizon: {holding_horizon_days}d" if holding_horizon_days else ""
+        self.log_action(ticker, f"OPEN_{signal}", f"{mode_str}{trade_mode} | Price: ₹{entry_price:.2f}, Qty: {shares}, SL: {stop_loss}, TP: {target}{horizon_str}", source=source)
         return trade_id
 
     def update_trade_mode(self, trade_id, new_mode, source='BOT'):
@@ -187,6 +240,22 @@ class PaperTradeManager:
                 elif target and current <= target:
                     pnl_pct = (entry - current) / entry
                     closed = True; reason = "TP"
+
+            # Time stop: never hold a bot position past the originating
+            # strategy's horizon (or the configured fallback). Manual trades
+            # have no horizon and are left to the user.
+            horizon = pos.get('holding_horizon_days')
+            if not closed and horizon and not pos.get('is_manual'):
+                if _trading_days_elapsed(pos.get('opened_at')) >= int(horizon):
+                    pnl_pct = (
+                        (current - entry) / entry if signal == 'BUY'
+                        else (entry - current) / entry
+                    )
+                    closed = True
+                    reason = "TIME_EXIT"
+                    logger.info(
+                        f"[PAPER] {ticker} reached its {horizon} trading-day horizon; closing."
+                    )
 
             if closed:
                 self.conn.execute(

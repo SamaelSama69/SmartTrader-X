@@ -6,7 +6,7 @@ import time
 import logging
 import schedule
 import pandas as pd
-from typing import List, Dict
+from typing import List, Dict, Optional
 import yfinance as yf
 from datetime import datetime
 from pathlib import Path
@@ -14,14 +14,20 @@ import sys
 import os
 import json
 
+import config
+
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from utils.paper_trade_manager import PaperTradeManager
 from utils.risk_manager import RiskManager
 from strategies.indian_momentum import IndianMomentumStrategy
-from strategies.stocks import SectorRotationStrategy
+from strategies.stocks import SectorRotationStrategy, MomentumBreakoutStrategy
+from strategies.algorithms import (
+    BullsAIStyleAlgorithm, IndianMomentumAlgorithm, 
+    MeanReversionBBAlgorithm, SectorRotationAlgorithm
+)
 from utils.market_regime import IndianMarketRegime
-from utils.multilingual_sentiment import get_news_aggregator
+from utils.multilingual_sentiment import get_news_aggregator, select_recent_market_news
 from utils.shoonya_broker import ShoonyaBroker
 from utils.reporting_service import ReportingService
 from utils.sentiment_db import SentimentDB
@@ -30,6 +36,14 @@ from utils.notifier import Notifier
 from utils.strategy_gatekeeper import StrategyGatekeeper
 from utils.memory_manager import PredictionMemory
 from utils.performance_tracker import StrategyPerformanceTracker
+from utils.bot_settings import load_settings
+from utils.regime_analysis import (
+    RegimeAnalyzer,
+    get_regime_config as shared_get_regime_config,
+    get_regime_strategy_weights,
+    normalize_strategy_result,
+    ensure_trade_plan,
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -40,8 +54,18 @@ class AutonomousBot:
         self.paper_mgr = PaperTradeManager()
         self.risk_mgr = RiskManager()
         self.regime_detector = IndianMarketRegime()
+        
+        # Core Strategies (initialized once)
         self.momentum_strategy = IndianMomentumStrategy()
         self.sector_rotation = SectorRotationStrategy()
+        self.momentum_breakout = MomentumBreakoutStrategy()
+        
+        # Algorithm Strategies (regime-aware)
+        self.bulls_ai = BullsAIStyleAlgorithm()
+        self.indian_momentum_algo = IndianMomentumAlgorithm()
+        self.mean_reversion = MeanReversionBBAlgorithm()
+        self.sector_rotation_algo = SectorRotationAlgorithm()
+        
         self.news_aggregator = get_news_aggregator()
         self.reporting_svc = ReportingService()
         self.sentiment_db = SentimentDB()
@@ -51,13 +75,32 @@ class AutonomousBot:
         self.prediction_memory = PredictionMemory()
         self.perf_tracker = StrategyPerformanceTracker()
         
+        # Regime-aware strategy selection
+        self.current_regime = None
+        self._init_regime_weights()
+        self.regime_analyzer = RegimeAnalyzer(
+            bulls_ai=self.bulls_ai,
+            momentum_breakout=self.momentum_breakout,
+            indian_momentum=self.indian_momentum_algo,
+            mean_reversion=self.mean_reversion,
+            sector_rotation=self.sector_rotation_algo,
+            indian_momentum_vcp=self.momentum_strategy,
+        )
+
+        # Re-seed exposure accounting after a restart. Only positions flagged
+        # cap_eligible count; the pre-existing book is grandfathered.
+        try:
+            self.risk_mgr.seed_cap_eligible_positions(self.paper_mgr.get_open_positions())
+        except Exception:
+            logger.debug("Could not seed risk manager positions", exc_info=True)
+        
         # Register bot with compliance manager
         self.algo_id = "SMARTTRADER_AUTO_001"
         self.compliance.register_algo(
             algo_id=self.algo_id,
             name="SmartTrader Pro Autonomous Bot",
-            description="Autonomous trend-following and momentum strategy",
-            strategy_type="momentum",
+            description="Regime-aware hybrid strategy (Sector Rotation + Bulls AI Momentum + Mean Reversion)",
+            strategy_type="hybrid",
             broker="shoonya" if self.mode == 'live' else "paper"
         )
         # For local testing, set a dummy IP
@@ -79,7 +122,7 @@ class AutonomousBot:
             else:
                 logger.info("Successfully connected to Shoonya Web API.")
                 
-        logger.info(f"Autonomous Bot initialized in {self.mode.upper()} mode.")
+        logger.info(f"Autonomous Bot initialized in {self.mode.upper()} mode with REGIME-AWARE HYBRID STRATEGY.")
 
     def manage_open_positions(self):
         logger.info("Checking open positions for SL/TP and SMART EXITs...")
@@ -140,6 +183,7 @@ class AutonomousBot:
                             df = self._fetch_data(pos['ticker'], "1d")
                             price = float(df['Close'].iloc[-1]) if not df.empty else pos['entry_price']
                             self.paper_mgr.close_trade(pos['id'], price, reason='EOD_SQUAREOFF', source='BOT')
+                            self.risk_mgr.record_trade(pos['ticker'], 0, 0.0, 'SELL', sector=pos.get('sector', 'UNKNOWN'))
                             logger.info(f"EOD closed: {pos['ticker']} at ₹{price:.2f}")
                         except Exception as e:
                             logger.error(f"EOD close failed for {pos['ticker']}: {e}")
@@ -153,14 +197,25 @@ class AutonomousBot:
         for u in trailing_updates:
             logger.info(f"Trailing stop updated: {u['ticker']} | {u['old_stop']:.2f} → {u['new_stop']:.2f}")
 
-        if self.mode == 'paper':
+        if self.mode in ('paper', 'live'):
+            # Exits are managed against the ledger in both modes. Live buy/sell
+            # order submission is not wired into this loop yet, so the same
+            # SL/TP/trailing/time exits apply to what the bot actually recorded.
             # 1. Standard SL/TP Check
             closed_summaries = self.paper_mgr.close_positions()
             for summary in closed_summaries:
                 logger.info(f"Closed {summary['ticker']} ({summary['reason']}) at ₹{summary['exit_price']:.2f}")
+                try:
+                    self.risk_mgr.apply_realized_pnl(summary['pnl_pct'] / 100.0)
+                except Exception:
+                    logger.debug("Could not apply realized P&L to equity", exc_info=True)
+                try:
+                    self.risk_mgr.record_trade(summary['ticker'], 0, 0.0, 'SELL')
+                except Exception:
+                    logger.debug("Could not release closed position from risk state", exc_info=True)
                 self.notifier.send(
                     subject=f"Trade Closed: {summary['ticker']} ({summary['pnl_pct']:+.2f}%)",
-                    message=f"Exit: ₹{summary['exit_price']:.2f} | Reason: {summary['reason']} | Mode: PAPER",
+                    message=f"Exit: ₹{summary['exit_price']:.2f} | Reason: {summary['reason']} | Mode: {self.mode.upper()}",
                     level="ORDER"
                 )
                 # Record outcome in PredictionMemory
@@ -190,12 +245,16 @@ class AutonomousBot:
                     df = self._fetch_data(ticker, "3mo") 
                     if df.empty: continue
                     
-                    # Fetch current sentiment via modern engine
-                    news_data = self.news_aggregator.fetch_news(ticker, days=3)
-                    
-                    # Compute aggregate sentiment robustly
-                    res = self.news_aggregator.get_aggregate_sentiment_from_news(ticker, news_data)
-                    sent_score = res['aggregate_sentiment']
+                    # Fetch current sentiment via modern engine with robust fallback
+                    try:
+                        news_data = self.news_aggregator.fetch_news(ticker, days=3)
+                        sentiment_res = self.news_aggregator.get_aggregate_sentiment_from_news(ticker, news_data)
+                        sent_score = sentiment_res.get('aggregate_sentiment', 0.0)
+                        if not isinstance(sent_score, (int, float)):
+                            sent_score = 0.0
+                    except Exception as e:
+                        logger.debug(f"Sentiment fetch failed for {ticker} in smart exit: {e}")
+                        sent_score = 0.0
                     
                     # Analyze for Smart Exit
                     bench_df = self._fetch_data("^NSEI", "3mo")
@@ -226,22 +285,174 @@ class AutonomousBot:
 
                     if closed_reason:
                         self.paper_mgr.close_trade(pos['id'], current_price, reason=closed_reason, source='BOT')
+                        self.risk_mgr.record_trade(ticker, 0, 0.0, 'SELL', sector=pos.get('sector', 'UNKNOWN'))
 
                 except Exception as e:
                     logger.error(f"Smart Exit check failed for {ticker}: {e}")
-                    
-        elif self.mode == 'live':
-            logger.info("Live position management is active.")
-            
-    def run_continuous_scan(self):
-        """Main non-blocking loop that cycles through sectors."""
-        if not self.is_market_open():
-            logger.info("Market closed. Managing open positions and scanning for next day...")
-            self.manage_open_positions()
-            # We do NOT return here. We want to continue scanning 24/7 to populate the Global Signal Buffer
-            # and find Top Opportunities for the next day.
 
-        # 1. Check if it's time to refresh the Sector Queue (Every 15 mins)
+    def _get_current_regime(self) -> str:
+        """Get current market regime and cache it."""
+        regime = self.regime_detector.get_regime()
+        self.current_regime = regime
+        return regime
+    
+    def _get_regime_config(self, regime: str) -> dict:
+        """Get strategy configuration for the current regime."""
+        # Ensure regime_strategy_weights is initialized (for testing with mocked __init__)
+        if not hasattr(self, 'regime_strategy_weights'):
+            self._init_regime_weights()
+        return shared_get_regime_config(regime)
+    
+    def _init_regime_weights(self):
+        """Initialize regime strategy weights (called during init or for testing)."""
+        self.regime_strategy_weights = get_regime_strategy_weights()
+
+    def _get_regime_analyzer(self) -> RegimeAnalyzer:
+        """Return the shared analyzer, lazily creating it when __init__ was mocked."""
+        if not hasattr(self, 'regime_analyzer'):
+            self.regime_analyzer = RegimeAnalyzer(
+                bulls_ai=getattr(self, 'bulls_ai', None),
+                momentum_breakout=getattr(self, 'momentum_breakout', None),
+                indian_momentum=getattr(self, 'indian_momentum_algo', None),
+                mean_reversion=getattr(self, 'mean_reversion', None),
+                sector_rotation=getattr(self, 'sector_rotation_algo', None),
+                indian_momentum_vcp=getattr(self, 'momentum_strategy', None),
+            )
+        return self.regime_analyzer
+    
+    def _analyze_with_regime_strategies(self, ticker: str, df: pd.DataFrame, bench_df: pd.DataFrame, 
+                                          sent_score: float, sector: str, regime_config: dict,
+                                          regime: str = None) -> dict:
+        """Analyze ticker using the shared regime-aware strategy combination."""
+        return self._get_regime_analyzer().analyze(
+            ticker, df, bench_df, sent_score, sector, regime_config, regime=regime
+        )
+
+    @staticmethod
+    def _normalize_strategy_result(result: dict | None) -> dict | None:
+        """Delegate to the shared normaliser (single source of truth)."""
+        return normalize_strategy_result(result)
+
+    @staticmethod
+    def _ensure_trade_plan(result: dict, df: pd.DataFrame, stop_atr_long: float = 1.5,
+                           target_rr_long: float = 3.0, stop_atr_short: float = 1.8,
+                           target_rr_short: float = 2.8) -> None:
+        """Delegate to the shared trade-plan fallback."""
+        ensure_trade_plan(
+            result, df,
+            stop_atr_long=stop_atr_long,
+            target_rr_long=target_rr_long,
+            stop_atr_short=stop_atr_short,
+            target_rr_short=target_rr_short,
+        )
+
+    def _charge_estimate(self, shares: int, price: float, exit_price: float, side: str) -> dict | None:
+        """Estimate buy/sell charges and net P&L for a proposed trade.
+
+        Uses the configured broker's delivery schedule so the bot only takes
+        trades whose target clears the round trip and whose stop loss is
+        measured after charges. Returns None when the ticket cannot be priced.
+        """
+        try:
+            from recommender.costs import quote
+
+            side = (side or "").upper()
+            if not shares or shares <= 0 or price is None or exit_price is None:
+                return None
+            price = float(price)
+            exit_price = float(exit_price)
+            if price <= 0 or exit_price <= 0:
+                return None
+
+            settings = load_settings()
+            broker = settings.get(
+                "broker_for_charges", getattr(config, "BROKER_FOR_CHARGES", "zerodha")
+            )
+            entry_value = shares * price
+            exit_value = shares * exit_price
+
+            if side in ("SHORT", "SELL"):
+                round_trip = quote(
+                    broker, buy_value=exit_value, sell_value=entry_value,
+                    product="delivery", scrips=1,
+                )
+                gross = entry_value - exit_value
+            else:
+                round_trip = quote(
+                    broker, buy_value=entry_value, sell_value=exit_value,
+                    product="delivery", scrips=1,
+                )
+                gross = exit_value - entry_value
+
+            charges = round_trip.total
+            net = gross - charges
+            return {
+                "invested": entry_value,
+                "exit_value": exit_value,
+                "charges": charges,
+                "gross": gross,
+                "net": net,
+                "net_pct": net / entry_value,
+            }
+        except Exception:
+            logger.debug("Charge estimate failed for %s", side, exc_info=True)
+            return None
+
+    def _annotate_charge_metrics(self, item: dict, result: dict) -> dict:
+        """Add net-of-charges upside/downside fields to a scan row."""
+        try:
+            settings = load_settings()
+            ref_price = float(result.get('current_price') or 0)
+            ticket_value = min(
+                float(settings.get('max_trade_value_cash', 0) or 0),
+                float(settings.get('max_stock_exposure_pct', 0.20))
+                * float(settings.get('max_portfolio_value_cash', 80000)),
+            )
+            ref_shares = int(ticket_value / ref_price) if ref_price > 0 else 0
+            ref_target = self._charge_estimate(
+                ref_shares, ref_price, result.get('price_target'), result['signal']
+            )
+            ref_stop = self._charge_estimate(
+                ref_shares, ref_price, result.get('stop_loss'), result['signal']
+            )
+            if ref_target and ref_stop:
+                item['est_charges'] = round(ref_target['charges'], 2)
+                item['net_upside_pct'] = round(ref_target['net_pct'] * 100, 2)
+                item['net_downside_pct'] = round(ref_stop['net_pct'] * 100, 2)
+                item['net_reward_risk'] = (
+                    round(ref_target['net'] / abs(ref_stop['net']), 2)
+                    if ref_stop['net'] < 0 else None
+                )
+        except Exception:
+            logger.debug("Could not annotate charge metrics", exc_info=True)
+        return item
+
+    def _run_strategy(self, strategy_name: str, ticker: str, df: pd.DataFrame, 
+                      bench_df: pd.DataFrame, sent_score: float, sector: str) -> dict:
+        """Run a specific strategy by name and normalize its payload."""
+        return self._get_regime_analyzer().run_strategy(
+            strategy_name, ticker, df, bench_df, sent_score, sector
+        )
+
+    def run_continuous_scan(self):
+        """Main non-blocking loop that cycles through sectors with regime-aware strategy selection."""
+        market_was_open = self.is_market_open()
+        if not market_was_open:
+            logger.info("Market closed. Managing open positions only.")
+            self.manage_open_positions()
+            # Don't execute new trades outside market hours
+            self._collect_signals_only()
+            return
+
+        # 1. Update Market Regime
+        regime = self._get_current_regime()
+        regime_config = self._get_regime_config(regime)
+        risk_mult = self.regime_detector.get_risk_multiplier(regime)
+        position_size_mult = regime_config.get('position_size_mult', 1.0)
+        
+        logger.info(f"REGIME: {regime} | Primary: {regime_config['primary']} | Secondary: {regime_config.get('secondary')} | Size Mult: {position_size_mult}x")
+
+        # 2. Check if it's time to refresh the Sector Queue (Every 15 mins)
         if (datetime.now() - self.last_full_rotation).total_seconds() > 900:
             logger.info("CYCLE: 15-Minute Re-evaluation of Sector Performance...")
             perf = self.sector_rotation.get_sector_performance()
@@ -252,9 +463,9 @@ class AutonomousBot:
             logger.warning("Sector queue empty. Initializing...")
             self.sector_queue = list(self.sector_rotation.SECTOR_TICKERS.keys())
 
-        # 2. Pick next sector and scan it
+        # 3. Pick next sector and scan it
         sector = self.sector_queue.pop(0)
-        logger.info(f"SCAN: Resuming scan for Sector [{sector}]")
+        logger.info(f"SCAN: Resuming scan for Sector [{sector}] | Regime: {regime}")
         
         tickers = self.sector_rotation.SECTOR_TICKERS.get(sector, [])
         target_stocks = [t if t.endswith('.NS') else f"{t}.NS" for t in tickers]
@@ -265,7 +476,6 @@ class AutonomousBot:
         
         bench_df = self._fetch_data("^NSEI", "1y")
         open_tickers = [p['ticker'] for p in self.paper_mgr.get_open_positions()]
-        risk_mult = self.regime_detector.get_risk_multiplier(self.regime_detector.get_regime())
 
         sector_signals = []
         for ticker in target_stocks:
@@ -283,17 +493,32 @@ class AutonomousBot:
                 if hasattr(df.index, 'tz') and df.index.tz is not None:
                     df.index = df.index.tz_convert(None)
                     
-                # DEEP SENTIMENT SCAN via Modern Engine
-                news_data = self.news_aggregator.fetch_news(ticker, days=3)
-                sentiment_res = self.news_aggregator.get_aggregate_sentiment_from_news(ticker, news_data)
-                sent_score = sentiment_res['aggregate_sentiment']
+                # DEEP SENTIMENT SCAN via Modern Engine (with robust fallback)
+                sent_articles = 0
+                try:
+                    news_data = self.news_aggregator.fetch_news(ticker, days=3)
+                    sentiment_res = self.news_aggregator.get_aggregate_sentiment_from_news(ticker, news_data)
+                    sent_score = sentiment_res.get('aggregate_sentiment', 0.0)
+                    if not isinstance(sent_score, (int, float)):
+                        sent_score = 0.0
+                    sent_articles = int(sentiment_res.get('article_count', len(news_data)) or 0)
+                except Exception as e:
+                    logger.debug(f"Sentiment fetch failed for {ticker}: {e}")
+                    sent_score = 0.0
+                    news_data = []
+                    sent_articles = 0
                 
-                top_headlines = [n['title'] for n in news_data[:3]]
+                top_headlines = [n.get('title', '') for n in news_data[:3]] if news_data else []
                 all_snippets = []
-                for n in news_data: all_snippets.extend(n.get('key_snippets', []))
+                for n in news_data: 
+                    all_snippets.extend(n.get('key_snippets', []))
 
-                # Analyze Strategy
-                result = self.momentum_strategy.analyze_ticker(ticker, df, bench_df, sent_score)
+                # Analyze with Regime-Aware Strategy Combination
+                result = self._analyze_with_regime_strategies(
+                    ticker, df, bench_df, sent_score, sector, regime_config, regime=regime
+                )
+                result['sentiment_articles'] = sent_articles
+                result['sentiment_available'] = sent_articles > 0
 
                 # Persist in Sentiment DB
                 self.sentiment_db.update_ticker(ticker, sent_score, top_headlines, result['reason'], all_snippets)
@@ -301,17 +526,23 @@ class AutonomousBot:
                 if result['signal'] != 'HOLD':
                     item = {
                         "ticker": ticker, "signal": result['signal'], "confidence": result['confidence'],
-                        "reason": result['reason'], "momentum": result['factors'].get('momentum_score', 0),
+                        "reason": result['reason'], "momentum": result['factors'].get('bulls_ai_momentum_score', 0) or result['factors'].get('indian_momentum_score', 0) or 0,
                         "sentiment": sent_score, "headlines": top_headlines, "snippets": all_snippets[:5],
+                        "sentiment_articles": sent_articles,
+                        "sentiment_available": sent_articles > 0,
+                        "regime": regime,
                         "timestamp": datetime.now().isoformat()
                     }
+                    # Charge-aware reference estimate at the max per-trade ticket,
+                    # so the scanner shows net upside/downside after costs.
+                    self._annotate_charge_metrics(item, result)
                     sector_signals.append(item)
 
-                # Execute Trade ( Kelly > 0.5)
+                # Execute Trade (confidence > 0.5)
                 if result['signal'] in ('BUY', 'SHORT') and result['confidence'] > 0.5:
                     
                     # --- Gatekeeper: only trade strategies that have been validated ---
-                    strategy_id = result.get('strategy_used', 'indian_momentum')
+                    strategy_id = result.get('strategy', 'hybrid')
                     gate_ok, gate_reason = self.gatekeeper.allow_trade(strategy_id, ticker)
                     if not gate_ok:
                         logger.info(f"[GATEKEEPER] Blocked {ticker} ({strategy_id}): {gate_reason}")
@@ -321,19 +552,16 @@ class AutonomousBot:
                         # Reduce confidence to 50% of normal when untested
                         result['confidence'] *= 0.5
 
-                    # After result is obtained and before trade execution, optionally override with best validated:
-                    best_validated = self.gatekeeper.get_best_validated_strategy(ticker)
-                    if best_validated and best_validated != strategy_id:
-                        logger.debug(f"Gatekeeper suggests {best_validated} over {strategy_id} for {ticker}")
-
                     price = result['current_price']
+                    
                     # Reduce position size by 20% during earnings season (gap risk)
                     from indian_config import is_earnings_season
                     earnings_discount = 0.80 if is_earnings_season() else 1.0
                     
                     # Dynamic Kelly: use REAL performance stats instead of hardcoded defaults
+                    # Apply regime-based position size multiplier
                     perf_stats = self.perf_tracker.get_strategy_stats(strategy_id)
-                    adjusted_confidence = result['confidence'] * risk_mult * earnings_discount
+                    adjusted_confidence = result['confidence'] * risk_mult * earnings_discount * position_size_mult
                     if perf_stats and perf_stats.get('win_rate') is not None:
                         shares = self.risk_mgr.size_position_dynamic(
                             price, adjusted_confidence, perf_stats
@@ -342,11 +570,63 @@ class AutonomousBot:
                         shares = self.risk_mgr.size_position_kelly(price, adjusted_confidence)
                     
                     # Pass sector to risk check
+                    try:
+                        self.risk_mgr.max_trade_value_cash = float(
+                            load_settings()["max_trade_value_cash"]
+                        )
+                    except Exception:
+                        pass
                     risk_check = self.risk_mgr.check_trade(ticker, shares, price, sector=sector)
                     
                     if shares > 0 and risk_check['allowed']:
                         final_shares = risk_check['adjusted_shares']
-                        
+
+                        if final_shares <= 0:
+                            logger.info(f"[SKIP] {ticker}: risk limits reduced position to 0 shares")
+                            continue
+
+                        # --- Charge-aware viability ---
+                        # Price the round trip to target and to stop with the
+                        # configured broker's delivery schedule. A signal is only
+                        # actionable when the target still makes money after
+                        # buy+sell charges and beats the stop loss after charges.
+                        target_plan = self._charge_estimate(
+                            final_shares, price, result.get('price_target'), result['signal']
+                        )
+                        stop_plan = self._charge_estimate(
+                            final_shares, price, result.get('stop_loss'), result['signal']
+                        )
+                        min_edge = float(load_settings().get("min_net_edge_pct", 0.005))
+                        min_rr = float(load_settings().get("min_net_reward_risk", 1.0))
+                        if target_plan is None or stop_plan is None:
+                            logger.info(
+                                f"[SKIP] {ticker}: cannot estimate charges without a target/stop"
+                            )
+                            continue
+                        net_rr = (
+                            target_plan['net'] / abs(stop_plan['net'])
+                            if stop_plan['net'] < 0 else float('inf')
+                        )
+                        if target_plan['net_pct'] < min_edge or net_rr < min_rr:
+                            logger.info(
+                                f"[SKIP] {ticker}: net edge {target_plan['net_pct']:.2%} "
+                                f"(min {min_edge:.2%}), net R:R {net_rr:.2f} "
+                                f"(min {min_rr:.2f}), charges ₹{target_plan['charges']:.2f} "
+                                f"on {final_shares} shares @ ₹{price:.2f}"
+                            )
+                            continue
+                        result['est_charges'] = round(target_plan['charges'], 2)
+                        result['net_upside_pct'] = round(target_plan['net_pct'] * 100, 2)
+                        result['net_downside_pct'] = round(stop_plan['net_pct'] * 100, 2)
+                        result['net_reward_risk'] = round(net_rr, 2)
+                        logger.info(
+                            f"[COST] {ticker} {result['signal']} {final_shares} sh @ ₹{price:.2f}: "
+                            f"charges ₹{target_plan['charges']:.2f}; "
+                            f"net upside {target_plan['net_pct']:.2%}, "
+                            f"net downside {stop_plan['net_pct']:.2%}, "
+                            f"net R:R {net_rr:.2f}"
+                        )
+
                         # SEBI Compliance Check
                         comp_res, reason = self.compliance.validate_order(
                             algo_id=self.algo_id, symbol=ticker, side=result['signal'],
@@ -366,29 +646,42 @@ class AutonomousBot:
                             'price_target': result['price_target'],
                             'strategy': strategy_id,
                             'sector': sector,
+                            'regime': regime,
                         })
 
                         self.paper_mgr.open_trade(
                             ticker, result['signal'], price, final_shares,
                             result['stop_loss'], result['price_target'],
                             sector=sector, prediction_id=pred_id,
-                            strategy=strategy_id
+                            strategy=strategy_id,
+                            holding_horizon_days=(
+                                result.get('holding_horizon_days')
+                                or config.DEFAULT_HOLDING_HORIZON_DAYS
+                            ),
+                            cap_eligible=True,
                         )
                         # Record trade in risk manager with sector context
                         self.risk_mgr.record_trade(ticker, final_shares, price, result['signal'], sector=sector)
-                        logger.info(f"ORDER: [AUTO] {result['signal']} {ticker} executed (Sector: {sector}).")
+                        logger.info(f"ORDER: [AUTO] {result['signal']} {ticker} executed (Sector: {sector}, Regime: {regime}).")
                         
                         # Notify
                         self.notifier.send(
                             subject=f"Trade Opened: {result['signal']} {ticker}",
-                            message=f"Entry: ₹{price:.2f} | SL: ₹{result['stop_loss']} | Tgt: ₹{result['price_target']} | Mode: {self.mode.upper()}",
+                            message=(
+                                f"Entry: ₹{price:.2f} | SL: ₹{result['stop_loss']} | "
+                                f"Tgt: ₹{result['price_target']} | "
+                                f"Est charges: ₹{result.get('est_charges', 0):.2f} | "
+                                f"Net upside: {result.get('net_upside_pct', 0):+.2f}% | "
+                                f"Net R:R: {result.get('net_reward_risk', 0):.2f} | "
+                                f"Mode: {self.mode.upper()} | Regime: {regime}"
+                            ),
                             level="ORDER"
                         )
 
             except Exception as e:
                 logger.error(f"Error in sector {sector} for {ticker}: {e}")
                 
-        # 3. Update Global Signal Buffer (Keep last 30 best signals across all sectors)
+        # 4. Update Global Signal Buffer (Keep last 30 best signals across all sectors)
         # Remove old signals from THIS sector first to avoid duplicates
         self.global_signal_buffer = [s for s in self.global_signal_buffer if s['ticker'] not in [t for t in target_stocks]]
         self.global_signal_buffer.extend(sector_signals)
@@ -412,6 +705,87 @@ class AutonomousBot:
         self._save_scan_results(final_ui_list)
         logger.info(f"Sector [{sector}] scan complete. Buffer now has {len(self.global_signal_buffer)} signals.")
 
+    def _collect_signals_only(self):
+        """Collect signals across all sectors without executing trades (used after market close)."""
+        logger.info("SIGNAL COLLECTION: Populating next-day signal buffer after market close...")
+        
+        # Update regime for signal collection
+        regime = self._get_current_regime()
+        regime_config = self._get_regime_config(regime)
+        logger.info(f"Signal Collection Regime: {regime} | Primary: {regime_config['primary']} | Secondary: {regime_config.get('secondary')}")
+        
+        self.last_full_rotation = datetime.now()  # Reset rotation timer
+        
+        for sector in list(self.sector_rotation.SECTOR_TICKERS.keys()):
+            tickers = self.sector_rotation.SECTOR_TICKERS.get(sector, [])
+            target_stocks = [t if t.endswith('.NS') else f"{t}.NS" for t in tickers]
+            
+            try:
+                batch_data = yf.download(target_stocks, period="61d", group_by='ticker', threads=True, progress=False, auto_adjust=True)
+                bench_df = self._fetch_data("^NSEI", "61d")
+                
+                for ticker in target_stocks:
+                    try:
+                        if ticker in [p['ticker'] for p in self.paper_mgr.get_open_positions()]: 
+                            continue
+                            
+                        if len(target_stocks) > 1:
+                            if ticker not in batch_data.columns.levels[0]: continue
+                            df = batch_data[ticker].dropna(subset=['Close']).copy()
+                        else:
+                            df = batch_data.dropna(subset=['Close']).copy()
+                            
+                        if df.empty or len(df) < 50: continue
+                        if hasattr(df.index, 'tz') and df.index.tz is not None:
+                            df.index = df.index.tz_convert(None)
+                        
+                        # Fetch sentiment with robust fallback
+                        sent_articles = 0
+                        try:
+                            news_data = self.news_aggregator.fetch_news(ticker, days=3)
+                            sentiment_res = self.news_aggregator.get_aggregate_sentiment_from_news(ticker, news_data)
+                            sent_score = sentiment_res.get('aggregate_sentiment', 0.0)
+                            if not isinstance(sent_score, (int, float)):
+                                sent_score = 0.0
+                            sent_articles = int(sentiment_res.get('article_count', len(news_data)) or 0)
+                            top_headlines = [n.get('title', '') for n in news_data[:3]] if news_data else []
+                        except:
+                            sent_score = 0.0
+                            sent_articles = 0
+                            top_headlines = []
+                        
+                        # Analyze with Regime-Aware Strategy Combination
+                        result = self._analyze_with_regime_strategies(
+                            ticker, df, bench_df, sent_score, sector, regime_config, regime=regime
+                        )
+                        
+                        if result['signal'] != 'HOLD':
+                            item = {
+                                "ticker": ticker, "signal": result['signal'], "confidence": result['confidence'],
+                                "reason": result['reason'], "momentum": result['factors'].get('bulls_ai_momentum_score', 0) or result['factors'].get('indian_momentum_score', 0) or 0,
+                                "sentiment": sent_score, "headlines": top_headlines,
+                                "sentiment_articles": sent_articles,
+                                "sentiment_available": sent_articles > 0,
+                                "regime": regime,
+                                "timestamp": datetime.now().isoformat()
+                            }
+                            self._annotate_charge_metrics(item, result)
+                            
+                            existing = [s for s in self.global_signal_buffer if s['ticker'] == ticker]
+                            if not existing or item['confidence'] > max((s['confidence'] for s in existing), default=0):
+                                self.global_signal_buffer = [s for s in self.global_signal_buffer if s['ticker'] != ticker]
+                                self.global_signal_buffer.append(item)
+                                
+                    except Exception as e:
+                        logger.debug(f"Signal collection error for {ticker}: {e}")
+                        
+            except Exception as e:
+                logger.debug(f"Sector signal collection error for {sector}: {e}")
+        
+        # Sort and save
+        self.global_signal_buffer = sorted(self.global_signal_buffer, key=lambda x: x['confidence'], reverse=True)[:30]
+        self._save_signal_buffer()
+        logger.info(f"Signal collection complete. Buffer has {len(self.global_signal_buffer)} signals.")
 
     def _save_scan_results(self, results):
         try:
@@ -435,10 +809,11 @@ class AutonomousBot:
                     logger.error(f"Error fetching index {name}: {e}")
 
             market_news = self.news_aggregator.fetch_news("Indian Stock Market", days=1)
+            market_news = select_recent_market_news(market_news, limit=20)
             mkt_sent = self.news_aggregator.get_aggregate_sentiment_from_news("Indian Stock Market", market_news)
             
             clean_news = []
-            for n in market_news[:20]: # Increased to 20
+            for n in market_news:
                 clean_news.append({
                     "title": n['title'], "source": n['source'], "link": n['link'], "published": n['published'],
                     "sentiment": n['sentiment'].sentiment_score, "description": n.get('description', '')[:250]
@@ -451,7 +826,7 @@ class AutonomousBot:
             temp_path = path.with_suffix(".tmp")
             with open(temp_path, 'w') as f:
                 json.dump({
-                    "last_updated": datetime.now().strftime("%H:%M:%S"),
+                    "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "regime": self.regime_detector.get_regime(),
                     "regime_metrics": self.regime_detector.current_metrics,
                     "indices": idx_data,

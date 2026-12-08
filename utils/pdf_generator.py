@@ -28,7 +28,7 @@ class PDFReportGenerator:
             name='Header1',
             parent=self.styles['Heading1'],
             fontSize=22,
-            textColor=colors.HexColor("#00FFA3"),
+            textColor=colors.HexColor("#34D399"),
             alignment=1,
             spaceAfter=20
         ))

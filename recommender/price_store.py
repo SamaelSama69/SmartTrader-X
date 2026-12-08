@@ -13,6 +13,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 DEFAULT_DB_PATH = Path(os.getenv("SMARTTRADER_PRICE_DB", ".cache/prices.sqlite3"))
@@ -126,40 +127,83 @@ class PriceStore:
                 connection.close()
         return result
 
-    def get_many(self, symbols: list[str]) -> dict[str, pd.DataFrame]:
+    def get_many(
+        self,
+        symbols: list[str],
+        *,
+        since: str | None = None,
+        close_only: bool = False,
+    ) -> dict[str, pd.DataFrame]:
+        """Read stored bars for ``symbols``.
+
+        ``since`` (an ISO session date) restricts the rows read, which keeps a
+        full-market build from paying for the whole history when only the recent
+        window is scored. ``close_only`` drops the OHLCV columns nobody scores,
+        so the result carries a single ``Close`` column.
+        """
         if not symbols or not self.path.exists():
             return {}
         self.initialize()
+        close_only_columns = ("symbol", "session_date", "close")
+        full_columns = ("symbol", "session_date", "open", "high", "low", "close", "volume")
+        selected = close_only_columns if close_only else full_columns
         placeholders = ",".join("?" for _ in symbols)
-        query = f"""
-            SELECT symbol, session_date, open, high, low, close, volume
-            FROM daily_prices
-            WHERE symbol IN ({placeholders})
-            ORDER BY symbol, session_date
-        """
+        query = f"SELECT {', '.join(selected)} FROM daily_prices WHERE symbol IN ({placeholders})"
+        params: list = list(symbols)
+        if since:
+            query += " AND session_date >= ?"
+            params.append(since)
+        query += " ORDER BY symbol, session_date"
         with _db_lock:
             connection = self._connect()
             try:
                 connection.execute("BEGIN")
-                rows = pd.read_sql_query(query, connection, params=symbols)
+                # A raw cursor skips pandas' per-row boxing, which cost more
+                # than the query itself on a full-market read.
+                rows = connection.execute(query, params).fetchall()
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
             finally:
                 connection.close()
-        if rows.empty:
+        if not rows:
             return {}
+        # Rows arrive ordered by symbol, so equal symbols are contiguous runs.
+        # Factorising once turns those runs into slices without a groupby.
+        raw_symbols, raw_dates, *raw_values = zip(*rows)
+        codes, uniques = pd.factorize(np.asarray(raw_symbols, dtype=object))
+        # Dates repeat across symbols, so parse the handful of distinct session
+        # dates once and gather instead of parsing every row.
+        date_codes, date_uniques = pd.factorize(np.asarray(raw_dates, dtype=object))
+        parsed = pd.DatetimeIndex(
+            pd.to_datetime(list(date_uniques), format="%Y-%m-%d"), name="Date"
+        )
+        index = parsed[date_codes]
+        value_names = list(selected[2:])
+        columns = []
+        for column in raw_values:
+            try:
+                columns.append(np.asarray(column, dtype="float64"))
+            except (TypeError, ValueError):
+                # Nullable OHLCV columns arrive as None; numpy needs NaN.
+                columns.append(np.fromiter(
+                    (np.nan if cell is None else cell for cell in column),
+                    dtype="float64",
+                    count=len(column),
+                ))
+        # One float matrix: constructing frames positionally from a slice of it
+        # is far cheaper than handing each frame its own dict of arrays.
+        matrix = np.column_stack(columns)
+        bounds = np.flatnonzero(np.diff(codes)) + 1
+        starts = np.concatenate(([0], bounds))
+        ends = np.concatenate((bounds, [len(codes)]))
+        labels = [name.capitalize() for name in value_names]
         result: dict[str, pd.DataFrame] = {}
-        for symbol, group in rows.groupby("symbol", sort=False):
-            group = group.drop(columns="symbol").set_index("session_date")
-            group.index = pd.to_datetime(group.index)
-            group.index.name = "Date"
-            group = group.rename(columns={
-                "open": "Open", "high": "High", "low": "Low",
-                "close": "Close", "volume": "Volume",
-            })
-            result[str(symbol)] = group
+        for start, end in zip(starts, ends):
+            result[str(uniques[codes[start]])] = pd.DataFrame(
+                matrix[start:end], index=index[start:end], columns=labels
+            )
         return result
 
     def merge(self, symbol: str, frame: pd.DataFrame) -> int:
@@ -271,6 +315,27 @@ class PriceStore:
             }
             for row in rows
         }
+
+    def fingerprint(self) -> tuple | None:
+        """Cheap identity of the current stored data.
+
+        WAL commits land in ``-wal`` and only reach the main file on a
+        checkpoint, so all three files are folded in; otherwise a background
+        merge could leave a reader looking at a stale snapshot.
+        """
+        parts = []
+        for candidate in (
+            self.path,
+            Path(f"{self.path}-wal"),
+            Path(f"{self.path}-shm"),
+        ):
+            try:
+                stat = candidate.stat()
+            except OSError:
+                parts.append(None)
+                continue
+            parts.append((stat.st_mtime_ns, stat.st_size))
+        return tuple(parts)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30)

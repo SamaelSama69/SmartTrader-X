@@ -20,7 +20,14 @@ class PortfolioBacktester:
     def __init__(self, initial_capital: float = 1000000.0, max_positions: int = 10):
         self.initial_capital = initial_capital
         self.max_positions = max_positions
-        self.risk_mgr = RiskManager(initial_capital=initial_capital)
+        # Backtests simulate the whole initial capital, not the live auto-bot's
+        # ₹80k forward-only portfolio cap. Keep the per-trade cap only.
+        self.risk_mgr = RiskManager(
+            initial_capital=initial_capital,
+            max_portfolio_value_cash=initial_capital,
+            max_stock_exposure_pct=1.0,
+            max_sector_exposure_pct=1.0,
+        )
         self.risk_mgr.max_open_positions = max_positions
         
     def run_backtest(self, algorithm, tickers: List[str], start_date: str, end_date: str) -> Dict:

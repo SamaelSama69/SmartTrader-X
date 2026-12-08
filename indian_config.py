@@ -246,8 +246,8 @@ SWING_TRADING_CONFIG = {
 # RISK MANAGEMENT (Indian Context)
 # =============================================================================
 INDIAN_RISK_CONFIG = {
-    "max_position_size_pct": 10.0,     # Max 10% per position
-    "max_sector_exposure_pct": 30.0,    # Max 30% in one sector
+    "max_position_size_pct": 20.0,     # Max 20% per position
+    "max_sector_exposure_pct": 50.0,    # Max 50% in one sector
     "max_capital_per_trade": 500000,    # Max 5 lakhs per trade (INR)
     "daily_loss_limit_pct": 2.0,       # Stop trading if 2% daily loss
     "max_open_positions": 10,           # Max 10 open positions

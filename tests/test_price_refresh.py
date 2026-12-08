@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from recommender import refresh
 from recommender.data import (
@@ -32,10 +33,48 @@ def _updates(tickers, start, end):
 
 
 def test_latest_completed_session_waits_for_the_close_and_skips_weekends():
+    assert latest_completed_session(datetime(2024, 1, 3, 8, 0, tzinfo=IST)) == date(2024, 1, 2)
+    assert latest_completed_session(datetime(2024, 1, 3, 9, 30, tzinfo=IST)) == date(2024, 1, 2)
     assert latest_completed_session(datetime(2024, 1, 3, 10, 0, tzinfo=IST)) == date(2024, 1, 2)
     assert latest_completed_session(datetime(2024, 1, 3, 16, 30, tzinfo=IST)) == date(2024, 1, 3)
     assert latest_completed_session(datetime(2024, 1, 6, 12, 0, tzinfo=IST)) == date(2024, 1, 5)
     assert latest_completed_session(date(2024, 1, 3)) == date(2024, 1, 3)
+
+
+def test_today_date_argument_means_session_is_completed_for_incremental_fetch(
+    monkeypatch, tmp_path
+):
+    from recommender import price_store
+
+    monkeypatch.setattr(
+        price_store, "DEFAULT_DB_PATH", tmp_path / "today-session.sqlite3"
+    )
+    monkeypatch.setattr("recommender.data.PRICE_REQUEST_GAP_SECONDS", 0)
+    store = PriceStore(tmp_path / "today-session.sqlite3")
+    store.merge(
+        "ABSLAMC.NS",
+        pd.DataFrame(
+            {"Close": [964.65]},
+            index=pd.DatetimeIndex(["2026-11-30"]),
+        ),
+    )
+    calls = []
+
+    def downloader(tickers, start, end):
+        calls.append((start, end))
+        return {
+            ticker: pd.DataFrame(
+                {"Close": [945.0]},
+                index=pd.DatetimeIndex(["2026-12-01"]),
+            )
+            for ticker in tickers
+        }
+
+    frames = fetch_incremental_closes(
+        ["ABSLAMC.NS"], downloader=downloader, today=date(2026, 12, 1)
+    )
+    assert calls == [("2026-11-30", "2026-12-02")]
+    assert frames["ABSLAMC.NS"]["Close"].iloc[-1] == pytest.approx(945.0)
 
 
 def test_fresh_cache_is_returned_without_a_download(tmp_path, monkeypatch):
@@ -145,6 +184,59 @@ def test_new_symbol_attempt_is_also_throttled_after_empty_yahoo_response(monkeyp
     )
 
     assert calls == [["AAA.NS"]]
+
+
+def test_price_history_download_requests_unadjusted_close(monkeypatch):
+    import yfinance as yf
+    from recommender.data import _download_history_batch
+
+    observed = {}
+
+    def download(tickers, **kwargs):
+        observed.update(kwargs)
+        return pd.DataFrame(
+            {"Close": [964.65], "Adj Close": [951.0]},
+            index=pd.DatetimeIndex(["2026-11-30"]),
+        )
+
+    monkeypatch.setattr(yf, "download", download)
+    monkeypatch.setattr("recommender.data.PRICE_REQUEST_GAP_SECONDS", 0)
+
+    frames = _download_history_batch(
+        ["ABSLAMC.NS"], "2026-11-29", "2026-12-02"
+    )
+
+    assert observed["auto_adjust"] is False
+    assert frames["ABSLAMC.NS"]["Close"].iloc[-1] == pytest.approx(951.0)
+
+
+def test_incremental_history_download_defaults_to_unadjusted_ohlcv(
+    monkeypatch, tmp_path
+):
+    from recommender import price_store
+
+    monkeypatch.setattr(
+        price_store, "DEFAULT_DB_PATH", tmp_path / "unadjusted.sqlite3"
+    )
+    monkeypatch.setattr("recommender.data.PRICE_REQUEST_GAP_SECONDS", 0)
+    captured = {}
+
+    def downloader(tickers, start, end):
+        captured["start"] = start
+        return {
+            ticker: pd.DataFrame(
+                {"Close": [100.0, 964.65]},
+                index=pd.to_datetime(["2026-11-27", "2026-11-30"]),
+            )
+            for ticker in tickers
+        }
+
+    frames = fetch_incremental_closes(
+        ["ABSLAMC.NS"],
+        downloader=downloader,
+        today=date(2026, 11, 30),
+    )
+    assert frames["ABSLAMC.NS"]["Close"].iloc[-1] == pytest.approx(964.65)
 
 
 def test_sqlite_price_store_merges_history_and_exposes_refresh_metadata(tmp_path):
@@ -420,3 +512,24 @@ def test_full_market_setting_is_opt_in(monkeypatch):
     assert refresh._full_market_default() is False
     monkeypatch.setenv("SMARTTRADER_REFRESH_FULL_MARKET", "true")
     assert refresh._full_market_default() is True
+    monkeypatch.setenv("SMARTTRADER_REFRESH_FULL_MARKET", "false")
+    assert refresh._full_market_default() is False
+
+
+def test_refresh_schedule_is_three_minutes_during_market_and_stops_at_1615(
+    monkeypatch,
+):
+    monkeypatch.setattr(refresh, "ACTIVE_INTERVAL", 180)
+    monkeypatch.setattr(refresh, "IDLE_INTERVAL", 1800)
+
+    before_open = datetime(2026, 12, 1, 9, 14, tzinfo=IST)
+    market_open = datetime(2026, 12, 1, 9, 15, tzinfo=IST)
+    before_cutoff = datetime(2026, 12, 1, 16, 14, tzinfo=IST)
+    cutoff = datetime(2026, 12, 1, 16, 15, tzinfo=IST)
+    weekend = datetime(2026, 12, 5, 11, 0, tzinfo=IST)
+
+    assert refresh._market_open(before_open) is False
+    assert refresh._market_open(market_open) is True
+    assert refresh._market_open(before_cutoff) is True
+    assert refresh._market_open(cutoff) is False
+    assert refresh._market_open(weekend) is False

@@ -28,7 +28,7 @@ import difflib
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from utils.multilingual_sentiment import get_news_aggregator
+from utils.multilingual_sentiment import get_news_aggregator, select_recent_market_news
 from utils.market_regime import IndianMarketRegime
 from strategies.indian_momentum import IndianMomentumStrategy
 from strategies.stocks import SectorRotationStrategy
@@ -37,6 +37,7 @@ from utils.shoonya_broker import ShoonyaBroker
 from utils.nse_data import get_nifty_universe
 from utils.performance_tracker import StrategyPerformanceTracker
 from utils.risk_manager import RiskManager
+from utils.regime_analysis import get_regime_analyzer, get_regime_config
 from utils.performance_report import PerformanceReport
 from utils.sentiment_db import SentimentDB
 from utils.testing_engine import TestingEngine
@@ -91,6 +92,10 @@ def init_session_state():
     if 'momentum_strategy' not in st.session_state:
         from strategies.indian_momentum import IndianMomentumStrategy
         st.session_state.momentum_strategy = IndianMomentumStrategy()
+    if 'regime_detector' not in st.session_state:
+        st.session_state.regime_detector = IndianMarketRegime()
+    if 'regime_analyzer' not in st.session_state:
+        st.session_state.regime_analyzer = get_regime_analyzer()
 
 init_session_state()
 
@@ -106,8 +111,59 @@ def load_shared_bot_data():
         except: return {}
     return {}
 
+SCAN_COLUMN_LABELS = {
+    'ticker': 'Ticker', 'signal': 'Signal', 'confidence': 'Confidence',
+    'momentum': 'Momentum', 'sentiment': 'Sentiment',
+    'net_upside_pct': 'Net upside %', 'net_downside_pct': 'Net downside %',
+    'net_reward_risk': 'Net R:R', 'est_charges': 'Est. charges (₹)',
+    'reason': 'Reason',
+}
+
+
+def format_scan_results(results, limit: int | None = None) -> pd.DataFrame:
+    """Build a display-ready scan table with human units.
+
+    Raw scan rows store confidence as a 0-1 fraction and use ``0`` for "not
+    measured" (WATCH rows). Rendering that verbatim produced ``0.000000`` and
+    made a watchlist look like a scored zero, so unmeasured values become an
+    em dash and real values become a percentage / signed score.
+    """
+    if limit is not None:
+        results = results[:limit]
+    df = pd.DataFrame(results)
+    cols = [c for c in (
+        'ticker', 'signal', 'confidence', 'momentum', 'sentiment',
+        'net_upside_pct', 'net_downside_pct', 'net_reward_risk', 'est_charges',
+        'reason',
+    ) if c in df.columns]
+    df = df[cols].copy()
+    if 'confidence' in df.columns:
+        conf = pd.to_numeric(df['confidence'], errors='coerce')
+        df['confidence'] = conf.map(
+            lambda v: '—' if pd.isna(v) or v <= 0 else f"{v:.0%}"
+        )
+    if 'momentum' in df.columns:
+        mom = pd.to_numeric(df['momentum'], errors='coerce')
+        df['momentum'] = mom.map(
+            lambda v: '—' if pd.isna(v) or v == 0 else f"{v:.2f}"
+        )
+    if 'sentiment' in df.columns:
+        sent = pd.to_numeric(df['sentiment'], errors='coerce')
+        df['sentiment'] = sent.map(lambda v: '—' if pd.isna(v) else f"{v:+.2f}")
+    for col, fmt in (
+        ('net_upside_pct', lambda v: f"{v:+.2f}%"),
+        ('net_downside_pct', lambda v: f"{v:+.2f}%"),
+        ('net_reward_risk', lambda v: f"{v:.2f}"),
+        ('est_charges', lambda v: f"{v:,.2f}"),
+    ):
+        if col in df.columns:
+            values = pd.to_numeric(df[col], errors='coerce')
+            df[col] = values.map(lambda v, _f=fmt: '—' if pd.isna(v) else _f(v))
+    return df.rename(columns=SCAN_COLUMN_LABELS)
+
+
 # --- CACHED DATA FETCHERS ---
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=900)
 def fetch_stock_data(ticker, period="1y"):
     if not ticker.startswith("^") and not ticker.endswith((".NS", ".BO")):
         ticker += ".NS"
@@ -138,6 +194,38 @@ def fetch_analysis_universe():
     return list(load_nse_equity_universe().symbols)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_live_prices(tickers: tuple[str, ...]) -> dict:
+    """Batched latest close for open positions, cached briefly.
+    Returns dict {ticker: float_price or None}."""
+    if not tickers:
+        return {}
+    data = yf.download(list(tickers), period='1d', progress=False, auto_adjust=True, group_by='ticker', threads=True)
+    prices = {}
+    for tk in tickers:
+        try:
+            if len(tickers) == 1:
+                close = data['Close'].iloc[-1]
+            else:
+                close = data[tk]['Close'].iloc[-1]
+            val = float(close)
+            prices[tk] = val if not pd.isna(val) and val > 0 else None
+        except Exception:
+            prices[tk] = None
+    return prices
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_day_changes(tickers: tuple[str, ...]) -> dict:
+    """Batched latest-day percentage change for scanner rows, cached briefly.
+
+    Delegates to ``utils.day_change`` so the missing-daily-bar handling is a
+    single tested implementation rather than page-local logic.
+    """
+    from utils.day_change import fetch_day_change_map
+    return fetch_day_change_map(tickers)
+
+
 def repair_missing_targets(trade):
     """Calculate and save SL/TP for trades that are missing them."""
     ticker = trade['ticker']
@@ -157,14 +245,14 @@ def repair_missing_targets(trade):
 st.markdown("""
 <style>
     .stApp { background-color: #0E1117; color: #E0E0E0; }
-    [data-testid="stMetricValue"] { font-size: 1.8rem !important; font-weight: 700 !important; color: #00FFA3 !important; }
-    .main-title { font-size: 2.2rem; font-weight: 800; background: linear-gradient(90deg, #00FFA3 0%, #00D1FF 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    [data-testid="stMetricValue"] { font-size: 1.8rem !important; font-weight: 700 !important; color: #34D399 !important; }
+    .main-title { font-size: 2.2rem; font-weight: 800; background: linear-gradient(90deg, #34D399 0%, #38BDF8 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
     .metric-card { background-color: #1A1C24; padding: 15px; border-radius: 10px; border: 1px solid #2A2D35; }
-    .pos-val { color: #00FFA3 !important; }
+    .pos-val { color: #34D399 !important; }
     .neg-val { color: #FF4B4B !important; }
-    .news-card { background-color: #1A1C24; padding: 12px; border-radius: 8px; border-left: 4px solid #00FFA3; margin-bottom: 10px; }
+    .news-card { background-color: #1A1C24; padding: 12px; border-radius: 8px; border-left: 4px solid #34D399; margin-bottom: 10px; }
     .sentiment-tag { font-size: 0.7rem; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; font-weight: bold; }
-    .sent-pos { background-color: #00FFA3; color: #0E1117; }
+    .sent-pos { background-color: #34D399; color: #0E1117; }
     .sent-neg { background-color: #FF4B4B; color: #FFFFFF; }
     .sent-neu { background-color: #555; color: #FFFFFF; }
 </style>
@@ -181,7 +269,7 @@ def render_profit_metric(label, value, delta=None):
     val_class = "neg-val" if is_neg else "pos-val"
     delta_html = ""
     if delta:
-        d_color = "#FF4B4B" if is_neg else "#00FFA3"
+        d_color = "#FF4B4B" if is_neg else "#34D399"
         delta_html = f'<div style="color: {d_color}; font-size: 0.8rem; font-weight: 500;">{delta}</div>'
 
     st.markdown(f"""
@@ -202,7 +290,7 @@ NAV_OPTIONS = [
     "Live Desk",
     "Market Pulse", "News Hub", "Strategy Scanner", "Deep Analysis",
     "Portfolio Hub", "Performance Report",
-    "Actions Hub", "Log Viewer", "Help & Guides",
+    "Actions Hub", "Log Viewer", "Help & Guides", "Settings",
 ]
 NAV_LABELS = {
     "Home": "🏠 Home (book overview)",
@@ -240,7 +328,7 @@ def render_sidebar(bot_data):
             if st.button("Logout"): st.session_state.shoonya.is_logged_in = False; st.rerun()
         st.subheader("🛡️ Risk Monitor")
         risk = st.session_state.risk_mgr.get_drawdown_stats(); dd = risk['drawdown_pct']
-        color = "#00FFA3" if dd < 3 else "#FFA500" if dd < 5 else "#FF4B4B"
+        color = "#34D399" if dd < 3 else "#FFA500" if dd < 5 else "#FF4B4B"
         st.markdown(f"Drawdown: <span style='color:{color}; font-weight:bold;'>{dd:.2f}%</span>", unsafe_allow_html=True)
         
         st.subheader("🔬 Strategy Validation")
@@ -280,7 +368,7 @@ def render_sidebar(bot_data):
             except: pass
 
         if is_active:
-            st.markdown(f"Auto Bot: <span style='color:#00FFA3;'>● RUNNING</span>", unsafe_allow_html=True)
+            st.markdown(f"Auto Bot: <span style='color:#34D399;'>● RUNNING</span>", unsafe_allow_html=True)
         else:
             st.markdown(f"Auto Bot: <span style='color:#FF4B4B;'>● OFFLINE</span>", unsafe_allow_html=True)
             st.caption("Last activity over 20m ago.")
@@ -294,7 +382,7 @@ def render_sidebar(bot_data):
         
         st.subheader("Market Regime")
         regime = bot_data.get('regime', 'BEAR_TREND').upper()
-        r_color = "#00FFA3" if "BULL" in regime else "#FF4B4B" if "BEAR" in regime else "#00D1FF"
+        r_color = "#34D399" if "BULL" in regime else "#FF4B4B" if "BEAR" in regime else "#38BDF8"
         st.markdown(f"""
             <div style="background-color: {r_color}22; padding: 10px; border-radius: 5px; border-left: 5px solid {r_color};">
                 <span style="color: {r_color}; font-weight: bold; font-size: 1.1em;">{regime.replace('_', ' ')}</span>
@@ -325,7 +413,7 @@ def render_top_bar(bot_data):
     vix_pct = vix_data.get('pct', 0)
     if vix_val < 13:
         vix_label = "🟡 COMPLACENCY"
-        vix_color = "#FFD700"
+        vix_color = "#D4AF37"
     elif vix_val <= 20:
         vix_label = "⚪ NORMAL"
         vix_color = "#E0E0E0"
@@ -347,7 +435,7 @@ def render_top_bar(bot_data):
         )
 
     sent = bot_data.get('market_sentiment', {}).get('aggregate_sentiment', 0.0)
-    s_color = "#00FFA3" if sent > 0 else "#FF4B4B" if sent < 0 else "#888"
+    s_color = "#34D399" if sent > 0 else "#FF4B4B" if sent < 0 else "#888"
     with cols[4]: st.markdown(f"**Market Sentiment** <h2 style='color:{s_color}; margin:0;'>{sent:+.2f}</h2>", unsafe_allow_html=True)
 
 def render_market_pulse(bot_data):
@@ -358,25 +446,22 @@ def render_market_pulse(bot_data):
             "market:nifty-history", fetch_stock_data, "^NSEI", ttl=300
         )
         if df is not None and not df.empty:
-            fig = px.line(df, y='Close', template="plotly_dark", color_discrete_sequence=["#00FFA3"])
+            fig = px.line(df, y='Close', template="plotly_dark", color_discrete_sequence=["#34D399"])
             fig.update_layout(height=350, margin=dict(l=0,r=0,t=0,b=0)); st.plotly_chart(fig, width="stretch")
         elif refreshing:
             st.caption("Nifty history is being refreshed in the background.")
         st.subheader("🔥 Top Opportunities")
         results = bot_data.get('results', [])
         if results:
-            df_res = pd.DataFrame(results[:5])
-            display_cols = ['ticker', 'signal', 'confidence', 'momentum']
-            for c in display_cols:
-                if c not in df_res.columns: df_res[c] = None
+            df_res = format_scan_results(results, limit=5)
             def color_sig_pulse(val): 
-                if val == 'BUY': return 'color: #00FFA3'
+                if val == 'BUY': return 'color: #34D399'
                 if val == 'SHORT': return 'color: #FF4B4B'
                 if val == 'SELL': return 'color: #FF9E9E'
-                if val == 'WATCH': return 'color: #00D1FF'
+                if val == 'WATCH': return 'color: #38BDF8'
                 return ''
-            try: styled_df_pulse = df_res[display_cols].style.map(color_sig_pulse, subset=['signal'])
-            except AttributeError: styled_df_pulse = df_res[display_cols].style.applymap(color_sig_pulse, subset=['signal'])
+            try: styled_df_pulse = df_res.style.map(color_sig_pulse, subset=['Signal'])
+            except AttributeError: styled_df_pulse = df_res.style.applymap(color_sig_pulse, subset=['Signal'])
             st.dataframe(styled_df_pulse, width="stretch", hide_index=True)
     with col2:
         st.subheader("🔍 Local Buzz")
@@ -385,7 +470,10 @@ def render_market_pulse(bot_data):
             with st.expander(f"**{t.capitalize()}** ({count} mentions)"):
                 for link in links.get(t, [])[:3]: st.markdown(f"🔗 [{link['title'][:50]}...]({link['link']})")
         st.subheader("📰 Market Intelligence")
-        for item in bot_data.get('all_news', [])[:6]:
+        pulse_news = select_recent_market_news(bot_data.get('all_news', []), limit=6)
+        if not pulse_news:
+            st.caption("No headlines from today or yesterday yet.")
+        for item in pulse_news:
             l = "POS" if item['sentiment'] > 0.05 else "NEG" if item['sentiment'] < -0.05 else "NEU"
             c = "sent-pos" if l == "POS" else "sent-neg" if l == "NEG" else "sent-neu"
             st.markdown(f'<div class="news-card"><div style="display:flex;justify-content:space-between;"><span class="sentiment-tag {c}">{l}</span><span style="font-size:0.6rem;color:#555;">{item["published"][:16]}</span></div><a href="{item["link"]}" style="color:#E0E0E0;text-decoration:none;">{item["title"][:70]}...</a></div>', unsafe_allow_html=True)
@@ -393,9 +481,12 @@ def render_market_pulse(bot_data):
 def render_news_hub(bot_data):
     st.subheader("📰 Market Intelligence Hub")
     render_sector_sentiment_background()
-    for item in bot_data.get('all_news', []):
+    hub_news = select_recent_market_news(bot_data.get('all_news', []), limit=40)
+    if not hub_news:
+        st.info("No headlines from today or yesterday yet. Run a fresh scan to update the feed.")
+    for item in hub_news:
         label = "POSITIVE" if item['sentiment'] > 0.05 else "NEGATIVE" if item['sentiment'] < -0.05 else "NEUTRAL"
-        color = "#00FFA3" if label == "POSITIVE" else "#FF4B4B" if label == "NEGATIVE" else "#888"
+        color = "#34D399" if label == "POSITIVE" else "#FF4B4B" if label == "NEGATIVE" else "#888"
         st.markdown(f'<div style="background-color:#1A1C24;padding:15px;border-radius:8px;margin-bottom:15px;border-left:5px solid {color};"><div style="display:flex;justify-content:space-between;"><span style="font-size:0.7rem;color:{color};font-weight:bold;">{label}</span><span style="font-size:0.7rem;color:#555;">{item["source"].upper()} • {item["published"][:16]}</span></div><a href="{item["link"]}" style="color:#E0E0E0;text-decoration:none;font-size:1.1rem;font-weight:600;">{item["title"]}</a><div style="font-size:0.85rem;color:#888;margin-top:5px;">{item["description"]}</div></div>', unsafe_allow_html=True)
 
 
@@ -454,12 +545,22 @@ def render_deep_analysis():
                     ttl=900,
                 )
                 nifty_df = fetch_stock_data("^NSEI")
-                result = st.session_state.momentum_strategy.analyze_ticker(
+                sent_info = news_sent or {}
+                sent_score = float(sent_info.get("aggregate_sentiment", 0.0) or 0.0)
+                sent_articles = int(sent_info.get("article_count", 0) or 0)
+                regime = st.session_state.regime_detector.get_regime()
+                regime_config = get_regime_config(regime)
+                result = st.session_state.regime_analyzer.analyze(
                     ticker,
                     df,
                     nifty_df,
-                    news_sent.get("aggregate_sentiment", 0.0) if news_sent else 0.0,
+                    sent_score,
+                    sector="UNKNOWN",
+                    regime_config=regime_config,
+                    regime=regime,
                 )
+                result["sentiment_articles"] = sent_articles
+                result["sentiment_available"] = sent_articles > 0
                 st.session_state.analysis_result = (result, df)
                 if news_refreshing:
                     st.caption("Ticker news sentiment is being refreshed in the background.")
@@ -468,7 +569,7 @@ def render_deep_analysis():
         if result['ticker'] == ticker:
             with col2:
                 h_cols = st.columns(5); sig = result['signal']
-                sig_c = "#00FFA3" if sig == 'BUY' else "#FF4B4B" if sig in ('SELL', 'SHORT') else "#888"
+                sig_c = "#34D399" if sig == 'BUY' else "#FF4B4B" if sig in ('SELL', 'SHORT') else "#888"
                 h_cols[0].markdown(f"<div style='text-align:center;'><span style='color:#888;font-size:0.8rem;'>SIGNAL</span><br><span style='color:{sig_c};font-size:1.8rem;font-weight:bold;'>{sig}</span></div>", unsafe_allow_html=True)
                 h_cols[1].metric("Conviction", f"{result['confidence']:.1%}" if sig != 'HOLD' else "NEUTRAL")
                 c_score = result['factors'].get('contrarian_score', 0)
@@ -480,10 +581,10 @@ def render_deep_analysis():
                 if c_score > 0.5:
                     # Underdog — good/neutral news but price lagging
                     if sent_raw > 0.2:
-                        c_color = "#00FFA3"   # Green — positive sentiment is the driver
+                        c_color = "#34D399"   # Green — positive sentiment is the driver
                         c_label = "🟢 Underdog (Positive News)"
                     else:
-                        c_color = "#FFD700"   # Gold — neutral news, momentum just weak
+                        c_color = "#D4AF37"   # Gold — neutral news, momentum just weak
                         c_label = "🟡 Underdog (Neutral News)"
                 elif c_score < -0.5:
                     # Overextended — price running hard despite bad/neutral news
@@ -509,6 +610,21 @@ def render_deep_analysis():
                 h_cols[3].metric("Target", f"₹{pt:.2f}" if pt else "N/A")
                 h_cols[4].metric("Stop Loss", f"₹{sl:.2f}" if sl else "N/A")
                 st.markdown(f"<div style='padding:10px;border-radius:5px;background:rgba(255,255,255,0.05);border-left:4px solid {sig_c};'><b>Status:</b> {result['reason']}</div>", unsafe_allow_html=True)
+                regime_name = result.get('regime') or st.session_state.regime_detector.get_regime()
+                components = [
+                    name for name, payload in (result.get('components') or {}).items()
+                    if payload and payload.get('signal') not in (None, 'HOLD')
+                ]
+                sent_txt = (
+                    f"news sentiment {result.get('sentiment', 0.0):+.2f} "
+                    f"from {result.get('sentiment_articles', 0)} article(s)"
+                    if result.get('sentiment_available')
+                    else "news sentiment unavailable (no recent articles)"
+                )
+                st.caption(
+                    f"Regime: **{regime_name}** · Strategies: "
+                    f"**{', '.join(components) or 'none produced a signal'}** · {sent_txt}"
+                )
                 with st.expander("💼 Trade Execution Hub", expanded=True):
                     try: exec_price = float(df['Close'].dropna().iloc[-1])
                     except: exec_price = result.get('current_price', 1.0)
@@ -565,42 +681,27 @@ def render_portfolio_hub():
         pnl_amt = 0.0; total_inv = 0.0
 
         if summary['open_positions']:
-            # --- FIX: Batched Price Fetching for Accuracy ---
+            # --- Batched Price Fetching (cached 60s) ---
             raw_tickers = [p['ticker'] for p in summary['open_positions']]
             # Normalize for yfinance
-            tickers = [t if (t.startswith("^") or t.endswith((".NS", ".BO"))) else f"{t}.NS" for t in raw_tickers]
-            
-            try:
-                # Use download() for robust batched prices
-                batch_data = yf.download(tickers, period='1d', progress=False, auto_adjust=True, group_by='ticker', threads=True)
+            tickers = tuple(t if (t.startswith("^") or t.endswith((".NS", ".BO"))) else f"{t}.NS" for t in raw_tickers)
+            price_map = fetch_live_prices(tickers)
 
-                for pos in summary['open_positions']:
-                    tk = pos['ticker']
-                    tk_lookup = tk if (tk.startswith("^") or tk.endswith((".NS", ".BO"))) else f"{tk}.NS"
-                    try:
-                        if len(tickers) == 1:
-                            curr = float(batch_data['Close'].iloc[-1])
-                        else:
-                            curr = float(batch_data[tk_lookup]['Close'].iloc[-1])
+            for pos in summary['open_positions']:
+                tk = pos['ticker']
+                tk_lookup = tk if (tk.startswith("^") or tk.endswith((".NS", ".BO"))) else f"{tk}.NS"
+                curr = price_map.get(tk_lookup)
+                if curr is None or curr <= 0:
+                    # Fallback if Close is NaN (market open)
+                    curr = pos['entry_price']
 
-                        if pd.isna(curr) or curr <= 0:
-                            # Fallback if Close is NaN (market open)
-                            curr = pos['entry_price']
-                    except:
-                        curr = pos['entry_price']
-
-                    pos['current_price'] = round(curr, 2)
-                    entry = pos['entry_price']
-                    # Calculate P&L % as a fraction (for internal use)
-                    pnl_fraction = ((curr - entry) / entry) if pos['signal'] == 'BUY' else ((entry - curr) / entry)
-                    pos['pnl_pct'] = round(pnl_fraction * 100, 2) # Now storing as percentage for display
-                    pnl_amt += pnl_fraction * entry * pos['shares']
-                    total_inv += entry * pos['shares']
-            except Exception as e:
-                st.error(f"Error fetching live prices: {e}")
-                for pos in summary['open_positions']:
-                    pos['current_price'] = pos['entry_price']
-                    pos['pnl_pct'] = 0.0
+                pos['current_price'] = round(curr, 2)
+                entry = pos['entry_price']
+                # Calculate P&L % as a fraction (for internal use)
+                pnl_fraction = ((curr - entry) / entry) if pos['signal'] == 'BUY' else ((entry - curr) / entry)
+                pos['pnl_pct'] = round(pnl_fraction * 100, 2) # Now storing as percentage for display
+                pnl_amt += pnl_fraction * entry * pos['shares']
+                total_inv += entry * pos['shares']
 
             growth = (pnl_amt / total_inv) * 100 if total_inv > 0 else 0
             h1, h2, h3 = st.columns(3)
@@ -609,16 +710,23 @@ def render_portfolio_hub():
 
             # --- RESTORED: Open Positions Table ---
             st.divider(); st.subheader("📂 Active Positions")
-            df_open = pd.DataFrame(summary['open_positions'])[['ticker', 'signal', 'trade_mode', 'is_manual', 'entry_price', 'current_price', 'pnl_pct', 'shares', 'stop_loss', 'target']]
-            # Format manual flag
+            df_open = pd.DataFrame(summary['open_positions'])[['ticker', 'signal', 'trade_mode', 'is_manual', 'opened_at', 'entry_price', 'current_price', 'pnl_pct', 'shares', 'stop_loss', 'target']]
+            # Format manual flag & opened_at
             df_open['is_manual'] = df_open['is_manual'].apply(lambda x: '🙋‍♂️ Yes' if x else '🤖 Bot')
+            df_open['opened_at'] = df_open['opened_at'].apply(lambda x: str(x)[:16].replace('T', ' ') if x else '')
             # Rename for display
-            df_open.columns = ['Ticker', 'Signal', 'Mode', 'Manual?', 'Entry ₹', 'Current ₹', 'P&L %', 'Qty', 'Stop Loss', 'Target']
+            df_open.columns = ['Ticker', 'Signal', 'Mode', 'Manual?', 'Opened At', 'Entry ₹', 'Current ₹', 'P&L %', 'Qty', 'Stop Loss', 'Target']
+            # Show a clean dash for an unset level instead of "None"/"nan", and
+            # round prices to paise instead of printing 1388.230000.
+            for _col in ('Stop Loss', 'Target'):
+                df_open[_col] = pd.to_numeric(df_open[_col], errors='coerce').map(
+                    lambda v: '—' if pd.isna(v) else f"{v:,.2f}"
+                )
 
             def color_pnl(val): 
                 try:
                     v = float(val)
-                    return 'color: #00FFA3' if v > 0 else 'color: #FF4B4B' if v < 0 else ''
+                    return 'color: #34D399' if v > 0 else 'color: #FF4B4B' if v < 0 else ''
                 except: return ''
 
             try: styled_open = df_open.style.map(color_pnl, subset=['P&L %']).format({'P&L %': '{:+.2f}%', 'Entry ₹': '{:,.2f}', 'Current ₹': '{:,.2f}'})
@@ -745,12 +853,18 @@ def render_performance_report():
                 
         with col2:
             st.subheader("📋 Performance Breakdown")
+            excluded = metrics.get("excluded_trades", 0)
             st.markdown(f"""
             - **Total Trades:** {metrics['total_trades']}
             - **Closed Trades:** {metrics['closed_trades']}
             - **Average Return:** {metrics['avg_return']}
             - **Profit Factor:** {metrics['profit_factor']}
             """)
+            if excluded:
+                st.warning(
+                    f"{excluded} closed trade(s) were excluded as corrupt: an "
+                    "unlevered cash-equity trade cannot return beyond ±100%."
+                )
             
             # Simple Trade Distribution
             df = pd.DataFrame(trades)
@@ -759,9 +873,18 @@ def render_performance_report():
                 if not closed.empty:
                     st.subheader("🎯 Signal Accuracy")
                     sig_counts = closed.groupby('signal').size().reset_index(name='count')
-                    fig_pie = px.pie(sig_counts, values='count', names='signal', 
-                                    template="plotly_dark", color_discrete_sequence=["#00FFA3", "#FF4B4B"])
-                    fig_pie.update_layout(height=250, margin=dict(l=20,r=20,t=20,b=20))
+                    fig_pie = px.pie(sig_counts, values='count', names='signal',
+                                    template="plotly_dark", color_discrete_sequence=["#34D399", "#FF4B4B"])
+                    fig_pie.update_traces(
+                        textinfo="percent+label",
+                        textfont=dict(color="#FFFFFF"),
+                        marker=dict(line=dict(color="#0E1117", width=2)),
+                    )
+                    fig_pie.update_layout(
+                        height=250, margin=dict(l=20, r=20, t=20, b=20),
+                        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                        legend=dict(font=dict(color="#E0E0E0")),
+                    )
                     st.plotly_chart(fig_pie, width="stretch")
     else:
         st.warning(metrics.get("status", "Insufficient data for detailed performance reporting."))
@@ -778,7 +901,7 @@ REGIME_ADVICE = {
     'UNKNOWN': '❓ Regime unknown — use default risk parameters',
 }
 REGIME_COLOR = {
-    'BULL_TREND': '#00FFA3', 'BULL_VOLATILE': '#FFD700',
+    'BULL_TREND': '#34D399', 'BULL_VOLATILE': '#D4AF37',
     'BEAR_TREND': '#FF6B6B', 'BEAR_VOLATILE': '#FF4B4B',
     'SIDEWAYS_LOW_VOL': '#888', 'SIDEWAYS_HIGH_VOL': '#FF8C00',
     'CRISIS': '#FF0000', 'UNKNOWN': '#555',
@@ -786,6 +909,24 @@ REGIME_COLOR = {
 
 def render_strategy_scanner(bot_data):
     st.subheader("⚡ Bot-Powered High-Conviction Scanner")
+
+    # --- Scan timestamp (date + time) ---
+    scan_stamp = bot_data.get('last_updated')
+    scan_file_at = None
+    try:
+        scan_file_at = datetime.fromtimestamp(BOT_SCAN_FILE.stat().st_mtime)
+    except Exception:
+        pass
+    if scan_stamp and len(str(scan_stamp)) >= 16:
+        scan_when = str(scan_stamp)
+    elif scan_file_at is not None:
+        scan_when = scan_file_at.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        scan_when = "unknown"
+    st.caption(
+        f"Scan data as of {scan_when} · page rendered "
+        f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+    )
 
     # --- Regime Advice Banner ---
     regime = bot_data.get('regime', 'UNKNOWN')
@@ -803,16 +944,47 @@ def render_strategy_scanner(bot_data):
 
     results = bot_data.get('results', [])
     if results:
-        df = pd.DataFrame(results); display_cols = ['ticker', 'signal', 'confidence', 'momentum', 'sentiment', 'reason']
+        df = format_scan_results(results)
+        # --- Live day change % (latest close vs prior close) ---
+        tickers = tuple(df['Ticker'].tolist()) if 'Ticker' in df.columns else ()
+        change_map = fetch_day_changes(tickers) if tickers else {}
+        if 'Ticker' in df.columns:
+            df.insert(
+                df.columns.get_loc('Signal') + 1,
+                'Day Change %',
+                df['Ticker'].map(
+                    lambda t: (
+                        f"{change_map[t]:+.2f}%" if change_map.get(t) is not None else '—'
+                    )
+                ),
+            )
         def color_sig(val):
-            if val == 'BUY': return 'color: #00FFA3; font-weight: bold'
+            if val == 'BUY': return 'color: #34D399; font-weight: bold'
             if val in ('SELL', 'SHORT'): return 'color: #FF4B4B; font-weight: bold'
-            if val == 'WATCH': return 'color: #00D1FF'
+            if val == 'WATCH': return 'color: #38BDF8'
             if val == 'HOLD': return 'color: #888'
             return ''
-        try: styled_df = df[display_cols].style.map(color_sig, subset=['signal'])
-        except AttributeError: styled_df = df[display_cols].style.applymap(color_sig, subset=['signal'])
+        def color_change(val):
+            try:
+                v = float(str(val).replace('%', '').replace(',', ''))
+                return 'color: #34D399' if v > 0 else 'color: #FF4B4B' if v < 0 else ''
+            except (TypeError, ValueError):
+                return ''
+        pct_cols = [c for c in ('Day Change %', 'Net upside %', 'Net downside %') if c in df.columns]
+        try:
+            styled_df = df.style.map(color_sig, subset=['Signal'])
+            for col in pct_cols:
+                styled_df = styled_df.map(color_change, subset=[col])
+        except AttributeError:
+            styled_df = df.style.applymap(color_sig, subset=['Signal'])
+            for col in pct_cols:
+                styled_df = styled_df.applymap(color_change, subset=[col])
         st.dataframe(styled_df, width="stretch", hide_index=True)
+        st.caption(
+            "Day Change % compares the latest session close with the prior session close, "
+            "reconstructed from intraday data so a missing daily bar cannot turn it into a multi-day move. "
+            "Net upside/downside and Net R:R are after estimated buy + sell charges."
+        )
     else: st.warning("Scanning... Ensure auto_bot.py is running.")
 
 def render_actions_hub():
@@ -821,10 +993,109 @@ def render_actions_hub():
     if logs:
         df = pd.DataFrame(logs); df['Time'] = pd.to_datetime(df['timestamp']).dt.strftime('%H:%M:%S')
         st.dataframe(df[['Time', 'ticker', 'action_type', 'details', 'source']], width="stretch", hide_index=True)
+    else:
+        st.info("No actions recorded yet. Paper and bot actions will appear here as you trade.")
 
 def render_help_guides():
     st.subheader("📚 Help Guides")
     st.markdown("### 🚀 Strategy & Risk\nKelly Criterion sizing and ATR-based stops.")
+
+
+def render_settings():
+    from utils.bot_settings import load_settings, save_settings
+    from recommender.costs import BROKERS
+
+    st.subheader("⚙️ Trading Settings")
+    st.caption(
+        "These limits are read by the auto-bot on every scan, so changes apply "
+        "to new trades without restarting it."
+    )
+    current = load_settings()
+
+    broker_keys = list(BROKERS)
+    broker_index = (
+        broker_keys.index(current["broker_for_charges"])
+        if current["broker_for_charges"] in broker_keys else 0
+    )
+
+    with st.form("bot_settings_form"):
+        max_cash = st.number_input(
+            "Max cash per trade (INR)",
+            min_value=1_000.0, max_value=10_000_000.0,
+            value=float(current["max_trade_value_cash"]), step=5_000.0,
+            help="Hard cap on the rupee value of any single new position.",
+        )
+        max_portfolio = st.number_input(
+            "Max total auto-bot investment (INR)",
+            min_value=1_000.0, max_value=10_000_000.0,
+            value=float(current["max_portfolio_value_cash"]), step=5_000.0,
+            help=(
+                "Total cash the auto-bot may keep invested across positions opened "
+                "from now on. Existing positions are grandfathered and never counted."
+            ),
+        )
+        max_stock_pct = st.number_input(
+            "Max per stock (% of total investment)",
+            min_value=1.0, max_value=100.0,
+            value=float(current["max_stock_exposure_pct"]) * 100, step=1.0,
+            help="A single stock may use at most this share of the total auto-bot investment.",
+        )
+        max_sector_pct = st.number_input(
+            "Max per sector (% of total investment)",
+            min_value=1.0, max_value=100.0,
+            value=float(current["max_sector_exposure_pct"]) * 100, step=1.0,
+            help="All open positions in one sector may use at most this share of the total auto-bot investment.",
+        )
+        broker = st.selectbox(
+            "Broker for charge estimates", broker_keys, index=broker_index,
+            format_func=lambda key: BROKERS[key].name,
+            help="Buy and sell charges are estimated from this broker's delivery schedule.",
+        )
+        min_edge = st.number_input(
+            "Minimum net edge after charges (%)",
+            min_value=0.0, max_value=20.0,
+            value=float(current["min_net_edge_pct"]) * 100, step=0.1,
+            help="A signal is skipped unless its target upside, net of round-trip charges, clears this.",
+        )
+        min_rr = st.number_input(
+            "Minimum net reward:risk after charges",
+            min_value=0.1, max_value=10.0,
+            value=float(current["min_net_reward_risk"]), step=0.1,
+            help="Net target profit divided by net stop loss, after charges.",
+        )
+        submitted = st.form_submit_button("Save settings", type="primary")
+
+    if submitted:
+        save_settings(
+            max_trade_value_cash=float(max_cash),
+            max_portfolio_value_cash=float(max_portfolio),
+            max_stock_exposure_pct=float(max_stock_pct) / 100.0,
+            max_sector_exposure_pct=float(max_sector_pct) / 100.0,
+            broker_for_charges=broker,
+            min_net_edge_pct=float(min_edge) / 100.0,
+            min_net_reward_risk=float(min_rr),
+        )
+        st.success("Settings saved. The next scan will use these limits.")
+        st.rerun()
+
+    saved = load_settings()
+    st.divider()
+    st.caption(
+        f"Active: max ₹{saved['max_trade_value_cash']:,.0f} per trade · "
+        f"max ₹{saved['max_portfolio_value_cash']:,.0f} total · "
+        f"{saved['max_stock_exposure_pct']:.0%} per stock · "
+        f"{saved['max_sector_exposure_pct']:.0%} per sector · "
+        f"{BROKERS.get(saved['broker_for_charges'], BROKERS['zerodha']).name} charges · "
+        f"min net edge {saved['min_net_edge_pct']:.2%} · "
+        f"min net R:R {saved['min_net_reward_risk']:.2f}"
+    )
+    st.info(
+        "Config defaults come from config.py / environment variables "
+        "(MAX_TRADE_VALUE_CASH, MAX_PORTFOLIO_VALUE_CASH, MAX_STOCK_EXPOSURE_PCT, "
+        "MAX_SECTOR_EXPOSURE_PCT, BROKER_FOR_CHARGES, MIN_NET_EDGE_PCT, "
+        "MIN_NET_REWARD_RISK). Saving here writes memory/bot_settings.json and "
+        "overrides them at runtime."
+    )
 
 def render_testing_lab():
     """Testing Lab: Backtest, Walk-Forward, Portfolio Sim, Monte Carlo, Compare."""
@@ -845,9 +1116,15 @@ def render_testing_lab():
     b2.metric("✅ Passed", gk_summary["passed"], delta=None)
     b3.metric("❌ Failed", gk_summary["failed"], delta=None)
     b4.metric("Pass Rate", f"{gk_summary['pass_rate']:.0f}%")
+    inconclusive = gk_summary.get("inconclusive", 0)
     st.caption(
         "This banner is the project's past validation history, not your current book. "
         "Your walkthrough result appears inside the Walkthrough tab below."
+        + (
+            f" {inconclusive} comparison run(s) had no pass/fail verdict and are excluded."
+            if inconclusive
+            else ""
+        )
     )
 
     st.divider()
@@ -1222,7 +1499,7 @@ def _render_single_result(r: dict, show_verdict: bool = True):
 
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=dates, y=values, mode="lines",
-                                  name="Portfolio", line=dict(color="#00D4AA", width=2)))
+                                  name="Portfolio", line=dict(color="#34D399", width=2)))
         fig.update_layout(
             title="Equity Curve", height=350,
             paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -1274,7 +1551,7 @@ def _render_walk_forward_result(r: dict):
         fig.add_bar(
             x=[f"Fold {i+1}" for i in range(len(fold_returns))],
             y=fold_returns,
-            marker_color=["#00D4AA" if v > 0 else "#FF4B4B" for v in fold_returns],
+            marker_color=["#34D399" if v > 0 else "#FF4B4B" for v in fold_returns],
         )
         fig.update_layout(
             title="Return Per Out-of-Sample Fold", height=300,
@@ -1405,7 +1682,7 @@ def _render_comparison_result(r: dict):
     traded_rows = [row for row in lb if row.get("total_trades", 0) > 0]
     if traded_rows:
         fig = go.Figure()
-        colors = ["#00D4AA" if row["verdict"] else "#FF4B4B" for row in traded_rows]
+        colors = ["#34D399" if row["verdict"] else "#FF4B4B" for row in traded_rows]
         fig.add_bar(
             x=[row["strategy"] for row in traded_rows],
             y=[row["return_pct"] for row in traded_rows],
@@ -1453,5 +1730,6 @@ def main():
     elif menu == "Actions Hub": render_actions_hub()
     elif menu == "Log Viewer": render_log_viewer()
     elif menu == "Help & Guides": render_help_guides()
+    elif menu == "Settings": render_settings()
 
 if __name__ == "__main__": main()

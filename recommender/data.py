@@ -38,7 +38,7 @@ DOWNLOAD_BATCH_SIZE = max(1, int(os.getenv("SMARTTRADER_DOWNLOAD_BATCH_SIZE", "1
 DOWNLOAD_WORKERS = max(1, int(os.getenv("SMARTTRADER_DOWNLOAD_WORKERS", "4")))
 PRICE_CACHE_RETRY_SECONDS = 600
 PRICE_REQUEST_GAP_SECONDS = max(
-    0.0, float(os.getenv("SMARTTRADER_YAHOO_REQUEST_GAP_SECONDS", "0.25"))
+    0.0, float(os.getenv("SMARTTRADER_YAHOO_REQUEST_GAP_SECONDS", "0.0"))
 )
 _yahoo_request_lock = threading.Lock()
 _yahoo_last_request_at = 0.0
@@ -250,7 +250,7 @@ def _download_period_batch(
         downloaded = yf.download(
             tickers,
             period=period,
-            auto_adjust=True,
+            auto_adjust=False,
             progress=False,
             group_by="ticker",
             threads=True,
@@ -271,10 +271,22 @@ def _download_period_batch(
             else:
                 continue
             if "Close" in frame.columns:
+                if (
+                    "Adj Close" in frame.columns
+                    and not frame["Adj Close"].isna().all()
+                ):
+                    frame["Close"] = frame["Adj Close"].fillna(frame["Close"])
                 frame = frame.dropna(subset=["Close"])
                 if not frame.empty:
                     frames[symbol] = frame
     elif len(tickers) == 1 and "Close" in downloaded.columns:
+        if (
+            "Adj Close" in downloaded.columns
+            and not downloaded["Adj Close"].isna().all()
+        ):
+            downloaded["Close"] = downloaded["Adj Close"].fillna(
+                downloaded["Close"]
+            )
         frame = downloaded.dropna(subset=["Close"])
         if not frame.empty:
             frames[tickers[0]] = frame
@@ -310,7 +322,11 @@ def latest_completed_session(now: datetime | date | None = None) -> date:
         while day.weekday() >= 5:
             day -= timedelta(days=1)
         return day
-    if moment.time() < SESSION_SETTLE_TIME:
+    if moment.time() < clock_time(9, 15):
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+    elif moment.time() >= clock_time(9, 15) and moment.time() < SESSION_SETTLE_TIME:
         day -= timedelta(days=1)
         while day.weekday() >= 5:
             day -= timedelta(days=1)
@@ -428,7 +444,12 @@ def fetch_incremental_closes(
     directory = cache_dir or PRICE_HISTORY_CACHE
     moment = datetime.now(IST)
     current_day = today or moment.date()
-    expected = latest_completed_session(today if today is not None else moment)
+    current_moment = (
+        datetime.combine(today, clock_time(23, 59), tzinfo=IST)
+        if today is not None
+        else moment
+    )
+    expected = latest_completed_session(current_moment)
     symbols = list(dict.fromkeys(_nse(ticker) for ticker in tickers))
     if not symbols:
         return {}
@@ -624,14 +645,50 @@ def fetch_incremental_closes(
     return cached
 
 
+_cached_closes: tuple[tuple, dict[str, pd.DataFrame]] | None = None
+
+
+def fetch_cached_closes(
+    tickers: list[str],
+    *,
+    window_days: int = 130,
+) -> dict[str, pd.DataFrame]:
+    """Read the recent close window straight from the SQLite store.
+
+    This is the build path: no network call and no CSV mirror read, so a
+    full-market build costs one bounded query instead of a warm-up download.
+    ``window_days`` covers roughly 90 sessions, comfortably past the 61 closes
+    the scorer needs; anything newer arrives from the background refresher.
+
+    The parsed frames are memoised against the store's size and mtime, so
+    repeated builds in one process skip the read while any background merge
+    invalidates them immediately. The frames are shared read-only; callers
+    must not mutate them.
+    """
+    from recommender.price_store import PriceStore
+
+    symbols = list(dict.fromkeys(_nse(ticker) for ticker in tickers))
+    if not symbols:
+        return {}
+    since = (datetime.now(IST).date() - timedelta(days=window_days)).isoformat()
+    store = PriceStore()
+    fingerprint = (tuple(symbols), since, store.fingerprint())
+    global _cached_closes
+    if _cached_closes and _cached_closes[0] == fingerprint:
+        return dict(_cached_closes[1])
+    frames = store.get_many(symbols, since=since, close_only=True)
+    _cached_closes = (fingerprint, frames)
+    return dict(frames)
+
+
 def _download_history_batch(tickers: list[str], start: str, end: str) -> dict[str, pd.DataFrame]:
-    """Fetch one date range for a group of symbols."""
+    """Fetch unadjusted OHLCV for one date range and symbol batch."""
     import yfinance as yf
 
     try:
         _wait_for_yahoo_slot()
         downloaded = yf.download(
-            tickers, start=start, end=end, auto_adjust=True, progress=False,
+            tickers, start=start, end=end, auto_adjust=False, actions=False, progress=False,
             group_by="ticker", threads=True,
         )
     except Exception:
@@ -650,8 +707,20 @@ def _download_history_batch(tickers: list[str], start: str, end: str) -> dict[st
             else:
                 continue
             if "Close" in frame.columns:
+                if (
+                    "Adj Close" in frame.columns
+                    and not frame["Adj Close"].isna().all()
+                ):
+                    frame["Close"] = frame["Adj Close"].fillna(frame["Close"])
                 frames[symbol] = frame.dropna(subset=["Close"])
     elif len(tickers) == 1 and "Close" in downloaded.columns:
+        if (
+            "Adj Close" in downloaded.columns
+            and not downloaded["Adj Close"].isna().all()
+        ):
+            downloaded["Close"] = downloaded["Adj Close"].fillna(
+                downloaded["Close"]
+            )
         frames[tickers[0]] = downloaded.dropna(subset=["Close"])
     return frames
 

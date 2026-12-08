@@ -1,0 +1,230 @@
+{
+  "timestamp": "2026-12-02T19:55:01.905369",
+  "tickers_analyzed": 10,
+  "custom_approach": {
+    "buys": [
+      {
+        "ticker": "SBIN.NS",
+        "score": 80.0,
+        "total": 80.0,
+        "sector": "BANKING",
+        "price": 609.3746481527445,
+        "momentum": 0.15884167819747952,
+        "trend": 0.1563134128468926,
+        "rsi": 47.633824954652994,
+        "sentiment": 0.0
+      },
+      {
+        "ticker": "HDFCBANK.NS",
+        "score": 79.5048389276993,
+        "total": 79.5048389276993,
+        "sector": "BANKING",
+        "price": 1656.745140649674,
+        "momentum": 0.2624757511764806,
+        "trend": 0.22058868059860193,
+        "rsi": 50.03517872872695,
+        "sentiment": 0.0
+      },
+      {
+        "ticker": "RELIANCE.NS",
+        "score": 69.14794546406053,
+        "total": 69.14794546406053,
+        "sector": "ENERGY",
+        "price": 8947.896232518966,
+        "momentum": 0.06671937834303088,
+        "trend": 0.025812743929526816,
+        "rsi": 52.75783569801802,
+        "sentiment": 0.0
+      },
+      {
+        "ticker": "TATASTEEL.NS",
+        "score": 68.98198381443912,
+        "total": 68.98198381443912,
+        "sector": "METALS",
+        "price": 1286.8413174731652,
+        "momentum": 0.005148674990869129,
+        "trend": 0.05825989042937629,
+        "rsi": 49.505917550172946,
+        "sentiment": 0.2294
+      },
+      {
+        "ticker": "TCS.NS",
+        "score": 49.24658468365373,
+        "total": 49.08393671353813,
+        "sector": "IT",
+        "price": 3872.471492250997,
+        "momentum": -0.00927296038158043,
+        "trend": -0.010843198007706722,
+        "rsi": 49.02990364763986,
+        "sentiment": 0.5
+      },
+      {
+        "ticker": "INFY.NS",
+        "score": 40.0,
+        "total": 38.949718837332306,
+        "sector": "IT",
+        "price": 2758.680360429321,
+        "momentum": 0.02407993345315451,
+        "trend": -0.03473377317862969,
+        "rsi": 49.39563670405252,
+        "sentiment": 0.0
+      },
+      {
+        "ticker": "ITC.NS",
+        "score": 39.37449857020736,
+        "total": 37.49799428082943,
+        "sector": "FMCG",
+        "price": 2981.245450243634,
+        "momentum": -0.06255014297926431,
+        "trend": 0.008692579550408253,
+        "rsi": 50.01512252474421,
+        "sentiment": 0.0
+      }
+    ],
+    "sells": [],
+    "watches": [
+      {
+        "ticker": "AXISBANK.NS",
+        "total": 29.186622543104537,
+        "sector": "BANKING",
+        "price": 1043.7085932840819,
+        "momentum": -0.03605162752741875,
+        "trend": -0.005436498517804256,
+        "rsi": 50.54069810076213,
+        "sentiment": 0.0
+      },
+      {
+        "ticker": "HINDUNILVR.NS",
+        "total": 27.965686789456058,
+        "sector": "FMCG",
+        "price": 2708.0393358159067,
+        "momentum": 0.03647862733929452,
+        "trend": -0.06918790379880613,
+        "rsi": 51.186689995347855,
+        "sentiment": -0.1378
+      },
+      {
+        "ticker": "MARUTI.NS",
+        "total": -1.8202296629141088,
+        "sector": "AUTO",
+        "price": 14996.655355235409,
+        "momentum": -0.28944000877726206,
+        "trend": -0.26637685533307587,
+        "rsi": 51.49375772181415,
+        "sentiment": 0.0
+      }
+    ]
+  },
+  "project_ranker": {
+    "buys": [
+      {
+        "ticker": "TATASTEEL.NS",
+        "score": 0.75,
+        "price": 1286.84,
+        "sentiment_score": 0.2294,
+        "sentiment_class": "positive",
+        "momentum": 0.0603,
+        "volatility": 0.5756
+      },
+      {
+        "ticker": "HDFCBANK.NS",
+        "score": 0.6,
+        "price": 1656.75,
+        "sentiment_score": 0.0,
+        "sentiment_class": "neutral",
+        "momentum": 0.2541,
+        "volatility": 0.4584
+      },
+      {
+        "ticker": "SBIN.NS",
+        "score": 0.6,
+        "price": 609.37,
+        "sentiment_score": 0.0,
+        "sentiment_class": "neutral",
+        "momentum": 0.1304,
+        "volatility": 0.4189
+      },
+      {
+        "ticker": "RELIANCE.NS",
+        "score": 0.5,
+        "price": 8947.9,
+        "sentiment_score": 0.0,
+        "sentiment_class": "neutral",
+        "momentum": 0.0695,
+        "volatility": 0.4359
+      },
+      {
+        "ticker": "TCS.NS",
+        "score": 0.25,
+        "price": 3872.47,
+        "sentiment_score": 0.5,
+        "sentiment_class": "positive",
+        "momentum": -0.0192,
+        "volatility": 0.2846
+      },
+      {
+        "ticker": "HINDUNILVR.NS",
+        "score": 0.25,
+        "price": 2708.04,
+        "sentiment_score": -0.1378,
+        "sentiment_class": "neutral",
+        "momentum": 0.0518,
+        "volatility": 0.3805
+      }
+    ],
+    "sells": []
+  },
+  "sentiment_data": {
+    "RELIANCE.NS": {
+      "score": 0.0,
+      "class": "neutral"
+    },
+    "ITC.NS": {
+      "score": 0.0,
+      "class": "neutral"
+    },
+    "TCS.NS": {
+      "score": 0.5,
+      "class": "positive"
+    },
+    "INFY.NS": {
+      "score": 0.0,
+      "class": "neutral"
+    },
+    "SBIN.NS": {
+      "score": 0.0,
+      "class": "neutral"
+    },
+    "AXISBANK.NS": {
+      "score": 0.0,
+      "class": "neutral"
+    },
+    "HDFCBANK.NS": {
+      "score": 0.0,
+      "class": "neutral"
+    },
+    "HINDUNILVR.NS": {
+      "score": -0.1378,
+      "class": "neutral"
+    },
+    "MARUTI.NS": {
+      "score": 0.0,
+      "class": "neutral"
+    },
+    "TATASTEEL.NS": {
+      "score": 0.2294,
+      "class": "positive"
+    }
+  },
+  "comparison": {
+    "custom_buy_count": 7,
+    "project_buy_count": 6,
+    "overlap_buys": 5,
+    "overlap_percentage": 71.4
+  },
+  "processing_time": {
+    "sentiment_fetch_seconds": 1.63,
+    "ranking_seconds": 0.006,
+    "throughput_stocks_per_sec": 1797.8
+  }
+}

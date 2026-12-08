@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import logging
+import uuid
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -56,6 +59,33 @@ def _render_price_refresh_status() -> None:
     if info["last_error"]:
         text += " Last refresh failed; the previous cache is still usable."
     st.caption(text)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _fetch_live_prices(tickers: tuple[str, ...]) -> dict:
+    """Batched latest close, cached for 60s. Returns {ticker: float|None}."""
+    if not tickers:
+        return {}
+    try:
+        import yfinance as yf
+        data = yf.download(
+            list(tickers), period="1d", progress=False,
+            auto_adjust=True, group_by="ticker", threads=True,
+        )
+    except Exception:
+        return {}
+    out: dict = {}
+    for tk in tickers:
+        try:
+            if len(tickers) == 1:
+                close = data["Close"].iloc[-1]
+            else:
+                close = data[tk]["Close"].iloc[-1]
+            val = float(close)
+            out[tk] = round(val, 2) if not pd.isna(val) and val > 0 else None
+        except Exception:
+            out[tk] = None
+    return out
 
 
 def render_recommendations() -> None:
@@ -165,7 +195,11 @@ def render_recommendations() -> None:
 
     if st.button("Build book", type="primary"):
         if live:
-            st.session_state.rec_build_job = None
+            # A fresh, unique job key is required: the build guard below only
+            # runs when the applied key differs from this one. Previously this
+            # was set to None, which made the guard always false and the build
+            # silently do nothing.
+            st.session_state.rec_build_job = uuid.uuid4().hex
             st.session_state.rec_build_applied = None
             st.session_state.rec_build_error = None
             ensure_price_refresh(full_market=bool(full_market))
@@ -345,13 +379,29 @@ def render_recommendations() -> None:
             "Net reward/risk": round(estimate["net_reward_risk"], 2),
         })
     if plan_rows:
+        price_as_of_str = (
+            f" as of {pd.Timestamp(price_as_of).date().isoformat()}"
+            if price_as_of is not None else ""
+        )
+        generated_at = _dt.datetime.now(ZoneInfo("Asia/Kolkata")).strftime(
+            "%Y-%m-%d %H:%M:%S IST"
+        )
         st.caption(
-            "Entry reference is the latest close used for sizing. Estimated fills apply 0.10% slippage "
-            "on entry and exit; the planned stop and target are price levels, not broker orders. "
-            "Estimated buy outlay includes buy-side charges."
+            f"Entry reference is the latest close used for sizing{price_as_of_str}. "
+            "Estimated fills apply 0.10% slippage on entry and exit; the planned stop and "
+            "target are price levels, not broker orders. Estimated buy outlay includes "
+            f"buy-side charges. Plan generated {generated_at}."
         )
         st.subheader("Trade plan and entry estimate")
-        st.dataframe(pd.DataFrame(plan_rows), hide_index=True, width="stretch")
+        plan_df = pd.DataFrame(plan_rows)
+        if st.session_state.get("rec_live"):
+            tickers = tuple(row["Ticker"] for row in plan_rows)
+            live_map = _fetch_live_prices(tickers)
+            plan_df.insert(
+                1, "Current (INR)",
+                plan_df["Ticker"].map(lambda t: live_map.get(t)),
+            )
+        st.dataframe(plan_df, hide_index=True, width="stretch")
         st.caption(
             "Exit results are estimates after selected-broker delivery charges and modeled slippage. "
             "They are scenarios, not forecasts; actual fills and charges can differ."

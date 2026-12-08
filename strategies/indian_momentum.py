@@ -441,10 +441,10 @@ class IndianMomentumStrategy:
                     # should penalize short conviction
                     result['confidence'] = min(0.90, base_conf - sentiment_impact - (contrarian_score * 0.10))
 
-                    if contrarian_score < -0.5:
+                    if sentiment_score < -0.15 or contrarian_score < -0.5:
                         result['reason'] = 'Panic Sell-off (Negative news + Technical breakdown)'
                     else:
-                        result['reason'] = 'Sustained technical downtrend with negative news bias'
+                        result['reason'] = 'Sustained technical downtrend (price below key moving averages)'
 
                     _attach_trade_plan(
                         result, current_price,

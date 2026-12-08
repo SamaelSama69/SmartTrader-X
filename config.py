@@ -102,6 +102,33 @@ def validate_config():
     if not (0 < MAX_POSITION_PCT <= 1):
         errors.append(f"MAX_POSITION_PCT should be between 0 and 1, got {MAX_POSITION_PCT}")
 
+    if MAX_TRADE_VALUE_CASH <= 0:
+        errors.append(f"MAX_TRADE_VALUE_CASH should be positive, got {MAX_TRADE_VALUE_CASH}")
+
+    if MAX_PORTFOLIO_VALUE_CASH <= 0:
+        errors.append(f"MAX_PORTFOLIO_VALUE_CASH should be positive, got {MAX_PORTFOLIO_VALUE_CASH}")
+
+    if not (0 < MAX_STOCK_EXPOSURE_PCT <= 1):
+        errors.append(f"MAX_STOCK_EXPOSURE_PCT should be between 0 and 1, got {MAX_STOCK_EXPOSURE_PCT}")
+
+    if not (0 < MAX_SECTOR_EXPOSURE_PCT <= 1):
+        errors.append(f"MAX_SECTOR_EXPOSURE_PCT should be between 0 and 1, got {MAX_SECTOR_EXPOSURE_PCT}")
+
+    if DEFAULT_HOLDING_HORIZON_DAYS <= 0:
+        errors.append(f"DEFAULT_HOLDING_HORIZON_DAYS should be positive, got {DEFAULT_HOLDING_HORIZON_DAYS}")
+
+    if BROKER_FOR_CHARGES not in {"zerodha", "groww", "upstox", "angel_one", "shoonya"}:
+        warnings.append(
+            f"BROKER_FOR_CHARGES '{BROKER_FOR_CHARGES}' is not a known broker; "
+            "charge estimates will fall back to Zerodha."
+        )
+
+    if not (0 <= MIN_NET_EDGE_PCT < 1):
+        warnings.append(f"MIN_NET_EDGE_PCT seems out of range: {MIN_NET_EDGE_PCT}")
+
+    if MIN_NET_REWARD_RISK <= 0:
+        errors.append(f"MIN_NET_REWARD_RISK should be positive, got {MIN_NET_REWARD_RISK}")
+
     if TRANSACTION_COST_BPS < 0:
         errors.append(f"TRANSACTION_COST_BPS should be non-negative, got {TRANSACTION_COST_BPS}")
 
@@ -213,6 +240,27 @@ CONFIDENCE_THRESHOLD = 0.70  # 70% confidence for signals
 INITIAL_CAPITAL = 1000000.0  # Paper trading capital
 MAX_POSITION_PCT = 0.10  # Max 10% per position
 TRANSACTION_COST_BPS = 10  # 10 basis points per trade
+
+# --- Auto-bot sizing and charge awareness ---
+# Hard cap on cash deployed into any single new trade (INR).
+MAX_TRADE_VALUE_CASH = float(os.getenv("MAX_TRADE_VALUE_CASH", "80000"))
+# Total cash the auto-bot may keep invested across all positions *opened from
+# now on*. Older positions are grandfathered and never counted against it.
+MAX_PORTFOLIO_VALUE_CASH = float(os.getenv("MAX_PORTFOLIO_VALUE_CASH", "80000"))
+# Share of MAX_PORTFOLIO_VALUE_CASH allowed in one stock / one sector.
+MAX_STOCK_EXPOSURE_PCT = float(os.getenv("MAX_STOCK_EXPOSURE_PCT", "0.20"))
+MAX_SECTOR_EXPOSURE_PCT = float(os.getenv("MAX_SECTOR_EXPOSURE_PCT", "0.50"))
+# Fallback maximum holding period (trading days) when a strategy does not
+# supply its own horizon. Positions are force-closed at TIME_EXIT afterwards.
+DEFAULT_HOLDING_HORIZON_DAYS = int(os.getenv("DEFAULT_HOLDING_HORIZON_DAYS", "30"))
+# Broker fee schedule used to estimate buy/sell charges.
+# One of: zerodha, groww, upstox, angel_one, shoonya.
+BROKER_FOR_CHARGES = os.getenv("BROKER_FOR_CHARGES", "zerodha").strip().lower()
+# Skip a trade unless its target upside, net of estimated round-trip charges,
+# clears this fraction of the ticket (0.005 = 0.5%).
+MIN_NET_EDGE_PCT = float(os.getenv("MIN_NET_EDGE_PCT", "0.005"))
+# Require at least this net reward:risk after charges (1.0 = break-even R:R).
+MIN_NET_REWARD_RISK = float(os.getenv("MIN_NET_REWARD_RISK", "1.0"))
 
 # Data Settings
 CACHE_DAYS = int(os.getenv("CACHE_DAYS", "30"))

@@ -17,6 +17,8 @@ from datetime import datetime, time as clock_time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 from recommender.data import (
     DOWNLOAD_BATCH_SIZE,
     DOWNLOAD_WORKERS,
@@ -30,11 +32,11 @@ from recommender.data import (
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 
-ACTIVE_INTERVAL = max(30.0, float(os.getenv("SMARTTRADER_REFRESH_INTERVAL", "300")))
+ACTIVE_INTERVAL = 180.0
 IDLE_INTERVAL = max(60.0, float(os.getenv("SMARTTRADER_REFRESH_IDLE_INTERVAL", "1800")))
 FULL_MARKET_SLICE = max(0, int(os.getenv("SMARTTRADER_REFRESH_FULL_SLICE", "300")))
 MARKET_OPEN = clock_time(9, 15)
-MARKET_CLOSE = clock_time(15, 30)
+MARKET_CLOSE = clock_time(16, 15)
 
 _lock = threading.Lock()
 _stop = threading.Event()
@@ -61,15 +63,18 @@ def ensure_started(full_market: bool = False) -> dict:
     if _disabled():
         return status()
     global _thread, _worker_process
+    full_market = full_market or _full_market_default()
+    if full_market:
+        os.environ["SMARTTRADER_REFRESH_FULL_MARKET"] = "1"
     if os.getenv("SMARTTRADER_REFRESH_WORKER_PROCESS") != "1":
         with _lock:
-            if full_market or _full_market_default():
+            if full_market:
                 _state["full_enabled"] = True
             if _worker_process is None or _worker_process.poll() is not None:
                 _launch_worker_process(full_market=full_market)
         return status()
     with _lock:
-        if full_market or _full_market_default():
+        if full_market:
             _state["full_enabled"] = True
     return status()
 
@@ -113,7 +118,13 @@ def refresh_once(full_market: bool | None = None) -> dict:
             candidates = full_symbols + [
                 symbol for symbol in default_symbols if symbol not in full_set
             ]
-            extra, cursor = _rolling_slice(candidates, cursor, FULL_MARKET_SLICE)
+            # A single queue pass starts as soon as a full-market refresh is
+            # requested; each network batch remains bounded in data.py.
+            extra, cursor = _rolling_slice(
+                candidates,
+                cursor,
+                max(FULL_MARKET_SLICE, len(candidates)),
+            )
             tickers = list(dict.fromkeys([*default_symbols, *extra]))
 
         frames = fetch_incremental_closes(
@@ -122,19 +133,36 @@ def refresh_once(full_market: bool | None = None) -> dict:
             batch_size=DOWNLOAD_BATCH_SIZE,
             max_workers=DOWNLOAD_WORKERS,
         )
-        default_ready = set(default_symbols).issubset(set(frames))
+        from recommender.price_store import PriceStore
+        requested_symbols = list(dict.fromkeys([*default_symbols, *tickers]))
+        latest_dates = PriceStore().latest_session_dates(requested_symbols)
+        if frames:
+            returned_dates = {
+                symbol: pd.Timestamp(frame.index.max()).date().isoformat()
+                for symbol, frame in frames.items()
+                if not frame.empty
+            }
+            latest_dates.update(returned_dates)
+        expected_session = _expected_session_day().isoformat()
+        default_ready = all(
+            latest_dates.get(symbol, "") >= expected_session
+            for symbol in default_symbols
+        )
         full_cursor = cursor
         full_ready = bool(
             selected_full
             and full_cursor == 0
-            and set(universe.symbols).issubset(set(frames))
+            and all(
+                latest_dates.get(symbol, "") >= expected_session
+                for symbol in universe.symbols
+            )
         )
         elapsed = time.monotonic() - started
         with _lock:
             _state.update(
                 last_cycle_at=datetime.now(timezone.utc),
                 last_duration_s=round(elapsed, 2),
-                last_symbols=len(frames),
+                last_symbols=len(latest_dates),
                 last_error=None,
                 cycles=_state["cycles"] + 1,
                 full_cursor=full_cursor,
@@ -297,6 +325,9 @@ def _launch_worker_process(full_market: bool = False) -> None:
     env["SMARTTRADER_REFRESH_WORKER_PROCESS"] = "1"
     if full_market:
         env["SMARTTRADER_REFRESH_FULL_MARKET"] = "1"
+        env["SMARTTRADER_REFRESH_FULL_SLICE"] = str(
+            max(FULL_MARKET_SLICE, 3000)
+        )
     command = [
         sys.executable,
         "-m",
@@ -383,17 +414,21 @@ def _next_interval() -> float:
 
 
 def _expected_session_day():
-    return latest_completed_session(datetime.now(IST))
+    moment = datetime.now(IST)
+    if moment.weekday() < 5 and moment.time() >= clock_time(9, 15):
+        return moment.date()
+    return latest_completed_session(moment)
 
 
 def _full_market_default() -> bool:
-    return os.getenv("SMARTTRADER_REFRESH_FULL_MARKET", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    configured = os.getenv("SMARTTRADER_REFRESH_FULL_MARKET")
+    if configured is None:
+        return False
+    return configured.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _market_open(moment: datetime) -> bool:
-    return moment.weekday() < 5 and MARKET_OPEN <= moment.time() <= MARKET_CLOSE
+    return moment.weekday() < 5 and MARKET_OPEN <= moment.time() < MARKET_CLOSE
 
 
 def _disabled() -> bool:

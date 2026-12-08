@@ -40,6 +40,8 @@ class NameScore:
     drawdown: float
     trade_score: float
     invest_score: float
+    news_sentiment: float = 0.0  # Fin-VADER sentiment score [-1, 1]
+    sentiment_class: str = 'neutral'  # 'positive', 'negative', 'neutral'
 
 
 @dataclass

@@ -7,8 +7,10 @@ from typing import Dict, List, Optional
 from datetime import datetime, date, timedelta
 from config import (
     MAX_POSITION_PCT, MAX_DRAWDOWN_PCT, INITIAL_CAPITAL,
-    TRANSACTION_COST_BPS
+    TRANSACTION_COST_BPS, MAX_TRADE_VALUE_CASH,
+    MAX_PORTFOLIO_VALUE_CASH, MAX_STOCK_EXPOSURE_PCT, MAX_SECTOR_EXPOSURE_PCT,
 )
+from utils.bot_settings import load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -16,21 +18,88 @@ logger = logging.getLogger(__name__)
 class RiskManager:
     """Centralized risk management for all trading operations"""
 
-    def __init__(self, initial_capital: float = None):
+    def __init__(self, initial_capital: float = None, max_trade_value_cash: float = None,
+                 max_portfolio_value_cash: float = None,
+                 max_stock_exposure_pct: float = None,
+                 max_sector_exposure_pct: float = None):
         self.initial_capital = initial_capital or INITIAL_CAPITAL
         self.current_capital = self.initial_capital
         self.max_position_pct = MAX_POSITION_PCT
         self.max_drawdown_pct = MAX_DRAWDOWN_PCT
+        if max_trade_value_cash is None:
+            try:
+                max_trade_value_cash = float(load_settings()["max_trade_value_cash"])
+            except Exception:
+                max_trade_value_cash = MAX_TRADE_VALUE_CASH
+        self.max_trade_value_cash = max_trade_value_cash
+        self.max_portfolio_value_cash = (
+            float(max_portfolio_value_cash) if max_portfolio_value_cash is not None
+            else MAX_PORTFOLIO_VALUE_CASH
+        )
+        self.max_stock_exposure_pct = (
+            float(max_stock_exposure_pct) if max_stock_exposure_pct is not None
+            else MAX_STOCK_EXPOSURE_PCT
+        )
+        self.max_sector_exposure_pct = (
+            float(max_sector_exposure_pct) if max_sector_exposure_pct is not None
+            else MAX_SECTOR_EXPOSURE_PCT
+        )
+        # Explicit constructor limits (used by tests and the backtester) take
+        # precedence over the live dashboard settings; otherwise settings win.
+        self._explicit_limits = {
+            'max_trade_value_cash': max_trade_value_cash is not None,
+            'max_portfolio_value_cash': max_portfolio_value_cash is not None,
+            'max_stock_exposure_pct': max_stock_exposure_pct is not None,
+            'max_sector_exposure_pct': max_sector_exposure_pct is not None,
+        }
         self.daily_loss_limit_pct = 0.02  # 2% daily loss limit
         self.max_open_positions = 10
-        self.max_sector_exposure_pct = 0.25 # Max 25% per sector
 
         self.daily_start_capital = self.current_capital
         self.last_reset_date = date.today()
-        self.open_positions = {}  # ticker -> {shares, entry_price, side, sector}
+        self.open_positions = {}  # ticker -> {shares, entry_price, side, sector, cap_eligible}
         self.trade_history = []   # rolling history for circuit breakers
         self.peak_capital = self.initial_capital
         self.trading_enabled = True
+
+    @staticmethod
+    def _is_cap_eligible(position: Dict) -> bool:
+        """Whether a position counts toward the new bot exposure caps.
+
+        Positions opened before the cap overhaul have no marker and are
+        grandfathered. Directly-injected positions in tests/callers that omit
+        the marker are treated as eligible.
+        """
+        return bool(position.get('cap_eligible', True))
+
+    def _eligible_positions(self) -> Dict[str, Dict]:
+        return {
+            ticker: pos for ticker, pos in self.open_positions.items()
+            if self._is_cap_eligible(pos)
+        }
+
+    def seed_cap_eligible_positions(self, positions: List[Dict]):
+        """Seed risk state from the ledger after a restart.
+
+        Every open position is tracked so the max-open-positions guard stays
+        correct, but only those explicitly flagged ``cap_eligible`` count toward
+        the new exposure caps. Older trades stay grandfathered.
+        ``current_capital`` is intentionally left untouched.
+        """
+        for pos in positions or []:
+            self.open_positions[pos['ticker']] = {
+                'shares': pos['shares'],
+                'entry_price': pos['entry_price'],
+                'side': pos.get('signal', 'BUY'),
+                'sector': pos.get('sector', 'UNKNOWN'),
+                'cap_eligible': bool(pos.get('cap_eligible')),
+            }
+        if self.open_positions:
+            eligible = len(self._eligible_positions())
+            logger.info(
+                "Risk Manager seeded %d open position(s), %d cap-eligible.",
+                len(self.open_positions), eligible,
+            )
 
     def sync_with_manager(self, paper_mgr_positions: List[Dict]):
         """Synchronize risk monitor state with actual open paper trades"""
@@ -40,13 +109,24 @@ class RiskManager:
                 'shares': pos['shares'],
                 'entry_price': pos['entry_price'],
                 'side': pos['signal'],
-                'sector': pos.get('sector', 'UNKNOWN')
+                'sector': pos.get('sector', 'UNKNOWN'),
+                'cap_eligible': bool(pos.get('cap_eligible', False)),
             }
         # Recalculate current capital based on initial minus invested
         invested = sum(p['shares'] * p['entry_price'] for p in self.open_positions.values())
         # Simplified: assumes cash = initial - invested (in production, track cash explicitly)
         self.current_capital = self.initial_capital - invested 
         logger.info(f"Risk Monitor synced: {len(self.open_positions)} positions tracked.")
+
+    def cap_shares_to_cash(self, shares: int, price: float) -> int:
+        """Cap a share count so its trade value stays within the cash limit."""
+        if price is None or price <= 0:
+            return 0
+        try:
+            cash_cap_shares = int(self.max_trade_value_cash / float(price))
+        except (TypeError, ValueError, ZeroDivisionError):
+            return 0
+        return max(min(int(shares), cash_cap_shares), 0)
 
     def check_trade(self, ticker: str, shares: int, price: float, sector: str = "UNKNOWN") -> Dict:
         """Check if a trade is allowed under risk rules"""
@@ -65,28 +145,103 @@ class RiskManager:
         if len(self.open_positions) >= self.max_open_positions and ticker not in self.open_positions:
             return {'allowed': False, 'reason': f'Max positions ({self.max_open_positions}) reached'}
 
-        # Check sector exposure (Correlation Guard)
-        if sector and sector != "UNKNOWN":
-            sector_value = sum(p['shares'] * p['entry_price'] for p in self.open_positions.values() if p.get('sector') == sector)
-            new_trade_value = shares * price
-            max_sector_value = self.initial_capital * self.max_sector_exposure_pct
-            
-            if (sector_value + new_trade_value) > max_sector_value:
-                available_room = max_sector_value - sector_value
-                if available_room <= 0:
-                    return {'allowed': False, 'reason': f'Sector [{sector}] limit reached ({self.max_sector_exposure_pct*100:.0f}%)'}
-                
-                adjusted = int(available_room / price)
-                result['adjusted_shares'] = max(adjusted, 0)
-                result['reason'] = f'Sector [{sector}] limit: reduced to {adjusted} shares'
+        # Load the live, dashboard-editable limits. Reading them on every call is
+        # what makes Settings changes apply without restarting the bot.
+        settings = load_settings()
+        def _limit(key: str, fallback):
+            if self._explicit_limits.get(key):
+                return getattr(self, key)
+            return settings.get(key, fallback)
 
-        # Check position size
-        position_value = result['adjusted_shares'] * price
-        max_position_value = self.current_capital * self.max_position_pct
-        if position_value > max_position_value:
-            adjusted = int(max_position_value / price)
-            result['adjusted_shares'] = max(adjusted, 0)
-            result['reason'] = f'Position reduced to {adjusted} shares (max {self.max_position_pct*100:.0f}%)'
+        max_trade_cash = float(_limit("max_trade_value_cash", self.max_trade_value_cash))
+        max_portfolio = float(_limit("max_portfolio_value_cash", self.max_portfolio_value_cash))
+        max_stock_pct = float(_limit("max_stock_exposure_pct", self.max_stock_exposure_pct))
+        max_sector_pct = float(_limit("max_sector_exposure_pct", self.max_sector_exposure_pct))
+        # Keep the attribute current so diagnostics and cap_shares_to_cash agree.
+        self.max_trade_value_cash = max_trade_cash
+        self.max_portfolio_value_cash = max_portfolio
+        self.max_stock_exposure_pct = max_stock_pct
+        self.max_sector_exposure_pct = max_sector_pct
+
+        adjusted = max(int(shares), 0)
+        reasons: List[str] = []
+        eligible = self._eligible_positions()
+        invested = sum(p['shares'] * p['entry_price'] for p in eligible.values())
+
+        def _block(reason: str) -> Dict:
+            return {'allowed': False, 'reason': reason, 'adjusted_shares': 0}
+
+        if price is None or price <= 0:
+            return _block('Invalid price for risk check')
+
+        # 1. Aggregate portfolio cap. Only positions opened after the cap was
+        #    introduced count, so the existing book is grandfathered.
+        portfolio_room = max_portfolio - invested
+        if portfolio_room <= 0:
+            return _block(
+                f'Portfolio cash cap reached (₹{max_portfolio:,.0f} already invested)'
+            )
+        portfolio_shares = int(portfolio_room / price)
+        if adjusted > portfolio_shares:
+            adjusted = max(portfolio_shares, 0)
+            reasons.append(
+                f'Portfolio cap: reduced to {adjusted} shares '
+                f'(max ₹{max_portfolio:,.0f} total investment)'
+            )
+
+        # 2. Per-stock exposure (default 20% of the portfolio allocation).
+        stock_value = sum(
+            p['shares'] * p['entry_price']
+            for key, p in eligible.items() if key == ticker
+        )
+        stock_room = max_stock_pct * max_portfolio - stock_value
+        if stock_room <= 0:
+            return _block(
+                f'Stock [{ticker}] limit reached ({max_stock_pct*100:.0f}% of portfolio)'
+            )
+        stock_shares = int(stock_room / price)
+        if adjusted > stock_shares:
+            adjusted = max(stock_shares, 0)
+            reasons.append(
+                f'Stock cap: reduced to {adjusted} shares '
+                f'(max {max_stock_pct*100:.0f}% in {ticker})'
+            )
+
+        # 3. Sector exposure (default 50% of the portfolio allocation).
+        if sector and sector != "UNKNOWN":
+            sector_value = sum(
+                p['shares'] * p['entry_price'] for p in eligible.values() if p.get('sector') == sector
+            )
+            sector_room = max_sector_pct * max_portfolio - sector_value
+            if sector_room <= 0:
+                return _block(
+                    f'Sector [{sector}] limit reached ({max_sector_pct*100:.0f}% of portfolio)'
+                )
+            sector_shares = int(sector_room / price)
+            if adjusted > sector_shares:
+                adjusted = max(sector_shares, 0)
+                reasons.append(
+                    f'Sector [{sector}] limit: reduced to {adjusted} shares '
+                    f'(max {max_sector_pct*100:.0f}%)'
+                )
+
+        # 4. Hard per-trade cash cap, independent of capital size.
+        cash_shares = int(max_trade_cash / price)
+        if adjusted > cash_shares:
+            adjusted = max(cash_shares, 0)
+            reasons.append(
+                f'Position reduced to {adjusted} shares '
+                f'(max ₹{max_trade_cash:,.0f} cash per trade)'
+            )
+
+        if adjusted <= 0:
+            return _block('; '.join(reasons) or 'Risk limits reduced position to 0 shares')
+
+        result = {
+            'allowed': True,
+            'reason': '; '.join(reasons),
+            'adjusted_shares': adjusted,
+        }
 
         # Check daily loss limit
         daily_pnl = self.current_capital - self.daily_start_capital
@@ -95,26 +250,39 @@ class RiskManager:
 
         return result
 
-    def record_trade(self, ticker: str, shares: int, price: float, side: str, sector: str = "UNKNOWN"):
-        """Record a trade for risk tracking"""
+    def record_trade(self, ticker: str, shares: int, price: float, side: str,
+                     sector: str = "UNKNOWN", cap_eligible: bool = True):
+        """Record a trade for risk tracking."""
         side = side.upper()
+        position = {
+            'shares': shares,
+            'entry_price': price,
+            'side': 'LONG' if side == 'BUY' else 'SHORT',
+            'sector': sector,
+            'cap_eligible': bool(cap_eligible),
+        }
         if side == 'BUY':
-            self.open_positions[ticker] = {'shares': shares, 'entry_price': price, 'side': 'LONG', 'sector': sector}
+            self.open_positions[ticker] = position
         elif side == 'SHORT':
-            self.open_positions[ticker] = {'shares': shares, 'entry_price': price, 'side': 'SHORT', 'sector': sector}
+            self.open_positions[ticker] = position
         elif side == 'SELL' and ticker in self.open_positions:
             del self.open_positions[ticker]
 
-        # Update capital (simplified)
-        cost = shares * price * (1 + TRANSACTION_COST_BPS / 10000)
-        if side in ('BUY', 'SHORT'):
-            self.current_capital -= cost
-        else:
-            self.current_capital += shares * price * (1 - TRANSACTION_COST_BPS / 10000)
-
-        # Update peak
+        # NOTE: ``current_capital`` tracks account equity, not free cash. Buying
+        # a position converts cash into holdings and is not a loss, so it must
+        # not be deducted here — doing so previously tripped the 2% daily-loss
+        # circuit breaker after the first couple of entries.
         if self.current_capital > self.peak_capital:
             self.peak_capital = self.current_capital
+
+    def apply_realized_pnl(self, pnl_fraction: float):
+        """Apply a closed trade's realized return to account equity."""
+        try:
+            pnl_fraction = float(pnl_fraction)
+        except (TypeError, ValueError):
+            return
+        self.current_capital *= (1.0 + pnl_fraction)
+        self.peak_capital = max(self.peak_capital, self.current_capital)
 
     def get_drawdown_stats(self) -> Dict:
         """Calculate real-time drawdown statistics."""

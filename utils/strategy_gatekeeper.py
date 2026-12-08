@@ -117,16 +117,32 @@ class StrategyGatekeeper:
         return best_strategy
 
     def summary(self) -> Dict:
-        """Dashboard-friendly summary of all validated strategies."""
+        """Dashboard-friendly summary of all validated strategies.
+
+        Only entries with a real pass/fail verdict count toward the pass rate.
+        ``comparison`` runs and records missing a verdict are reported
+        separately as ``inconclusive`` so ``passed + failed`` always equals
+        ``total_tests`` (previously a 50-entry cache could show 1 passed and
+        45 failed, leaving the four comparison rows silently unaccounted).
+        """
         self._load()
-        total = len(self._cache)
-        passed = sum(1 for e in self._cache.values()
-                     if e.get("verdict", {}).get("pass", False))
-        failed = sum(1 for e in self._cache.values()
-                     if not e.get("verdict", {}).get("pass", True))
+        passed = 0
+        failed = 0
+        inconclusive = 0
+        for entry in self._cache.values():
+            verdict = entry.get("verdict")
+            if not isinstance(verdict, dict) or "pass" not in verdict:
+                inconclusive += 1
+                continue
+            if verdict["pass"]:
+                passed += 1
+            else:
+                failed += 1
+        total = passed + failed
         return {
             "total_tests": total,
             "passed": passed,
             "failed": failed,
+            "inconclusive": inconclusive,
             "pass_rate": round(passed / max(total, 1) * 100, 1),
         }

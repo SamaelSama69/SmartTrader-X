@@ -76,3 +76,16 @@ def no_live_api(monkeypatch):
 
     monkeypatch.setattr("yfinance.download", _fake_download)
     yield
+
+
+@pytest.fixture(autouse=True)
+def isolated_paper_ledger(monkeypatch, tmp_path):
+    """Point PaperTradeManager at a throwaway DB for every test.
+
+    Without this, a mocked ₹1500 fill could be written into the real
+    memory/paper_trades.db, which is exactly what corrupted the dashboard's
+    performance report.
+    """
+    ledger = tmp_path / "paper_trades.db"
+    monkeypatch.setenv("SMARTTRADER_PAPER_DB", str(ledger))
+    yield ledger
